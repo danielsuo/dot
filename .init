@@ -20,6 +20,8 @@ trap cleanup EXIT
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 
 # Pre-create base XDG/local directories so GNU Stow links individual configs
 # rather than folding ~/.config, ~/.local, or tmux plugin state into ~/dot.
@@ -52,6 +54,7 @@ fi
 
 eval "$("$BREW" shellenv)"
 BREW_DIR="${HOMEBREW_PREFIX:-$(dirname "$(dirname "$BREW")")}"
+export PATH="$HOME/.local/bin:$CARGO_HOME/bin:$PATH"
 
 # Sync dotfiles repo early and re-exec if .init changed or was launched remotely.
 export DOT_DIR="${DOT_DIR:-$HOME/dot}"
@@ -169,6 +172,41 @@ if [[ -n "$OUTDATED_FORMULAE" ]]; then
 fi
 if [[ ${#UPGRADE_FORMULAE[@]} -gt 0 ]]; then
   "$BREW" upgrade "${UPGRADE_FORMULAE[@]}"
+fi
+
+# Install and upgrade default Python via uv idempotently (links python/python3 into ~/.local/bin).
+if command -v uv >/dev/null 2>&1; then
+  uv python install --default || echo "Warning: uv python install failed; continuing." >&2
+  uv python upgrade || echo "Warning: uv python upgrade failed; continuing with installed Python." >&2
+else
+  echo "Warning: uv not found on PATH; skipping uv Python installation." >&2
+fi
+
+# Install and update Rust toolchain (stable) via rustup idempotently (no dual toolchains).
+RUSTUP_INIT_URL="${DOT_RUSTUP_INIT_URL:-https://sh.rustup.rs}"
+RUSTUP_BIN="$CARGO_HOME/bin/rustup"
+if [[ ! -x "$RUSTUP_BIN" ]]; then
+  if command -v rustup >/dev/null 2>&1; then
+    RUSTUP_BIN="$(command -v rustup)"
+  else
+    RUSTUP_TMP="$(mktemp -d)"
+    CLEANUP_PATHS+=("$RUSTUP_TMP")
+    if curl --proto '=https' --tlsv1.2 -sSf "$RUSTUP_INIT_URL" -o "$RUSTUP_TMP/rustup-init.sh"; then
+      sh "$RUSTUP_TMP/rustup-init.sh" -y --no-modify-path --default-toolchain stable \
+        || echo "Warning: rustup installer failed; continuing." >&2
+    else
+      echo "Warning: failed to download rustup installer from $RUSTUP_INIT_URL; continuing." >&2
+    fi
+  fi
+fi
+if [[ -x "$RUSTUP_BIN" ]]; then
+  if ! "$RUSTUP_BIN" toolchain list 2>/dev/null | grep -q '^stable'; then
+    "$RUSTUP_BIN" toolchain install stable || echo "Warning: rustup toolchain install stable failed; continuing." >&2
+  fi
+  if ! "$RUSTUP_BIN" show active-toolchain >/dev/null 2>&1; then
+    "$RUSTUP_BIN" default stable || echo "Warning: rustup default stable failed; continuing." >&2
+  fi
+  "$RUSTUP_BIN" update stable || echo "Warning: rustup update failed; continuing with local toolchain." >&2
 fi
 
 # Install and upgrade casks idempotently.

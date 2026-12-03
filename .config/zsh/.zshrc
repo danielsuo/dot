@@ -8,11 +8,6 @@ export VISUAL=nvim
 ################################################################################
 # PATH
 ################################################################################
-export PATH="$HOME/.local/bin:$PATH"
-export PATH="$HOME/go/bin:$PATH"
-export PATH="$HOME/.cargo/bin:$PATH"
-export PATH="$HOME/.elan/bin:$PATH"
-
 if [[ "$OSTYPE" == "darwin"* ]]; then
   if [[ -z "${HOMEBREW_PREFIX:-}" ]]; then
     if [[ -x /opt/homebrew/bin/brew ]]; then
@@ -29,6 +24,9 @@ if [[ "$OSTYPE" == "darwin"* ]]; then
 elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
   export PATH="$HOME"/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/bin:"$PATH"
 fi
+
+typeset -U path PATH
+export PATH="$HOME/.config/impromptu/bin:$HOME/.local/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/go/bin:$HOME/.elan/bin:$PATH"
 
 ################################################################################
 # Terminal
