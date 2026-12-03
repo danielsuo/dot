@@ -1,0 +1,492 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "Error: .init is intended for macOS (Darwin), got $(uname -s)." >&2
+  exit 1
+fi
+
+CLEANUP_PATHS=()
+cleanup() {
+  local p
+  if [[ ${#CLEANUP_PATHS[@]} -gt 0 ]]; then
+    for p in "${CLEANUP_PATHS[@]}"; do
+      [[ -n "$p" ]] && rm -rf "$p"
+    done
+  fi
+}
+trap cleanup EXIT
+
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+
+# Pre-create base XDG/local directories so GNU Stow links individual configs
+# rather than folding ~/.config, ~/.local, or tmux plugin state into ~/dot.
+mkdir -p \
+  "$XDG_CONFIG_HOME" \
+  "$XDG_DATA_HOME" \
+  "$XDG_CACHE_HOME" \
+  "$XDG_CONFIG_HOME/tmux/plugins" \
+  "$HOME/.local/bin"
+
+resolve_brew() {
+  if [[ -n "${HOMEBREW_PREFIX:-}" && -x "$HOMEBREW_PREFIX/bin/brew" ]]; then
+    echo "$HOMEBREW_PREFIX/bin/brew"
+  elif [[ -x /opt/homebrew/bin/brew ]]; then
+    echo "/opt/homebrew/bin/brew"
+  elif [[ -x /usr/local/bin/brew ]]; then
+    echo "/usr/local/bin/brew"
+  elif command -v brew >/dev/null 2>&1; then
+    command -v brew
+  else
+    return 1
+  fi
+}
+
+# Install Homebrew first (also installs Xcode Command Line Tools / git if absent).
+if ! BREW="$(resolve_brew)"; then
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  BREW="$(resolve_brew)"
+fi
+
+eval "$("$BREW" shellenv)"
+BREW_DIR="${HOMEBREW_PREFIX:-$(dirname "$(dirname "$BREW")")}"
+
+# Sync dotfiles repo early and re-exec if .init changed or was launched remotely.
+export DOT_DIR="${DOT_DIR:-$HOME/dot}"
+DOT_DIR="${DOT_DIR%/}"
+DOT_REPO_SSH="${DOT_REPO_SSH:-git@github.com:danielsuo/dot.git}"
+DOT_REPO_HTTPS="${DOT_REPO_HTTPS:-https://github.com/danielsuo/dot.git}"
+
+PRE_SYNC_HEAD=""
+if [[ -d "$DOT_DIR/.git" ]]; then
+  PRE_SYNC_HEAD="$(git -C "$DOT_DIR" rev-parse HEAD 2>/dev/null || true)"
+  branch="$(git -C "$DOT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || echo main)"
+  origin_url="$(git -C "$DOT_DIR" remote get-url origin 2>/dev/null || true)"
+
+  fetch_ok=0
+  if GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes" \
+    git -C "$DOT_DIR" fetch --quiet origin; then
+    fetch_ok=1
+  elif [[ "$origin_url" == git@github.com:* ]]; then
+    if GIT_TERMINAL_PROMPT=0 git -C "$DOT_DIR" -c url."https://github.com/".insteadOf="git@github.com:" \
+      fetch --quiet origin; then
+      fetch_ok=1
+    fi
+  fi
+
+  if [[ $fetch_ok -eq 1 ]]; then
+    if git -C "$DOT_DIR" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
+      upstream_head="$(git -C "$DOT_DIR" rev-parse "refs/remotes/origin/$branch")"
+      if [[ "$PRE_SYNC_HEAD" != "$upstream_head" ]]; then
+        if ! git -C "$DOT_DIR" rebase --autostash "refs/remotes/origin/$branch"; then
+          git -C "$DOT_DIR" rebase --abort >/dev/null 2>&1 || true
+          echo "Error: failed to rebase $DOT_DIR onto origin/$branch. Resolve conflicts and re-run." >&2
+          exit 1
+        fi
+      fi
+    fi
+  else
+    echo "Warning: unable to fetch origin updates for $DOT_DIR; continuing with local checkout." >&2
+  fi
+elif [[ -e "$DOT_DIR" ]]; then
+  echo "Error: $DOT_DIR exists and is not a git repository." >&2
+  exit 1
+else
+  if ! GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes" \
+    git clone "$DOT_REPO_SSH" "$DOT_DIR"; then
+    git clone "$DOT_REPO_HTTPS" "$DOT_DIR"
+  fi
+fi
+
+DOT_DIR_REAL="$(cd "$DOT_DIR" && pwd -P)"
+POST_SYNC_HEAD="$(git -C "$DOT_DIR" rev-parse HEAD 2>/dev/null || true)"
+
+is_canonical_init=0
+if [[ -f "$0" ]]; then
+  script_dir="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P || true)"
+  if [[ -n "$script_dir" && "$script_dir/$(basename "$0")" == "$DOT_DIR_REAL/.init" ]]; then
+    is_canonical_init=1
+  fi
+fi
+
+if [[ "${DOT_INIT_REEXEC:-0}" != "1" && -f "$DOT_DIR/.init" ]]; then
+  if [[ "$PRE_SYNC_HEAD" != "$POST_SYNC_HEAD" || $is_canonical_init -eq 0 ]]; then
+    echo "Re-executing updated $DOT_DIR/.init..."
+    exec env DOT_INIT_REEXEC=1 bash "$DOT_DIR/.init" ${1+"$@"}
+  fi
+fi
+
+# Refresh Homebrew metadata and install/upgrade formulae (arch-aware, idempotent).
+"$BREW" update || echo "Warning: brew update failed; continuing with local metadata." >&2
+
+FORMULAE=(
+  bazelisk
+  coreutils
+  fzf
+  gcc
+  gh
+  llvm
+  lua
+  luarocks
+  neovim
+  node
+  oh-my-posh
+  ripgrep
+  stow
+  tmux
+  tpm
+  uv
+  wireguard-tools
+  zsh
+)
+if [[ "$(uname -m)" != "arm64" ]]; then
+  FORMULAE+=(gdb)
+fi
+
+INSTALLED_FORMULAE="$("$BREW" list --formula -1 2>/dev/null || true)"
+MISSING_FORMULAE=()
+for pkg in "${FORMULAE[@]}"; do
+  pkg_name="${pkg##*/}"
+  if ! printf '%s\n' "$INSTALLED_FORMULAE" | grep -qxF -- "$pkg_name"; then
+    MISSING_FORMULAE+=("$pkg")
+  fi
+done
+if [[ ${#MISSING_FORMULAE[@]} -gt 0 ]]; then
+  "$BREW" install "${MISSING_FORMULAE[@]}"
+fi
+
+OUTDATED_FORMULAE="$("$BREW" outdated --formula --quiet 2>/dev/null || true)"
+UPGRADE_FORMULAE=()
+if [[ -n "$OUTDATED_FORMULAE" ]]; then
+  for pkg in "${FORMULAE[@]}"; do
+    pkg_name="${pkg##*/}"
+    if printf '%s\n' "$OUTDATED_FORMULAE" | grep -qxF -- "$pkg_name"; then
+      UPGRADE_FORMULAE+=("$pkg")
+    fi
+  done
+fi
+if [[ ${#UPGRADE_FORMULAE[@]} -gt 0 ]]; then
+  "$BREW" upgrade "${UPGRADE_FORMULAE[@]}"
+fi
+
+# Install and upgrade casks idempotently.
+# Note: Adobe Lightroom installs via Adobe Creative Cloud (no brew cask).
+# Meta Muse (Muse.app, https://muse.ai/) requires a signed download (the brew 'muse' cask is disabled).
+CASKS=(
+  1password
+  adobe-creative-cloud
+  claude-code
+  google-chrome
+  hammerspoon
+  homerow
+  karabiner-elements
+  miniforge
+  wezterm
+  wireshark-app
+)
+
+INSTALLED_CASKS="$("$BREW" list --cask -1 2>/dev/null || true)"
+for cask in "${CASKS[@]}"; do
+  cask_name="${cask##*/}"
+  if ! printf '%s\n' "$INSTALLED_CASKS" | grep -qxF -- "$cask_name"; then
+    "$BREW" install --cask "$cask" || echo "Warning: failed to install cask '$cask' (may already exist in /Applications)." >&2
+  fi
+done
+
+OUTDATED_CASKS="$("$BREW" outdated --cask --quiet 2>/dev/null || true)"
+if [[ -n "$OUTDATED_CASKS" ]]; then
+  for cask in "${CASKS[@]}"; do
+    cask_name="${cask##*/}"
+    if printf '%s\n' "$OUTDATED_CASKS" | grep -qxF -- "$cask_name"; then
+      "$BREW" upgrade --cask "$cask" || echo "Warning: failed to upgrade cask '$cask'." >&2
+    fi
+  done
+fi
+
+# Set up git & GitHub SSH auth idempotently.
+if [[ -z "$(git config --global user.email || true)" ]]; then
+  git config --global user.email "danielsuo@gmail.com"
+fi
+if [[ -z "$(git config --global user.name || true)" ]]; then
+  git config --global user.name "Daniel Suo"
+fi
+git config --global pull.rebase true
+
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+if [[ ! -f "$HOME/.ssh/id_ed25519" ]]; then
+  ssh-keygen -q -C "danielsuo@gmail.com" -t ed25519 -N '' -f "$HOME/.ssh/id_ed25519"
+fi
+if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
+  eval "$(ssh-agent -s)"
+fi
+ssh-add --apple-use-keychain "$HOME/.ssh/id_ed25519" 2>/dev/null || ssh-add "$HOME/.ssh/id_ed25519" 2>/dev/null || true
+
+if ! gh auth status -h github.com >/dev/null 2>&1; then
+  if [[ -t 0 ]]; then
+    gh auth login -h github.com -p ssh -w
+  else
+    echo "Note: non-interactive stdin; skipping 'gh auth login'." >&2
+  fi
+fi
+
+if [[ "$(git -C "$DOT_DIR" remote get-url origin 2>/dev/null || true)" == "$DOT_REPO_HTTPS" ]] \
+  && gh auth status -h github.com >/dev/null 2>&1; then
+  git -C "$DOT_DIR" remote set-url origin "$DOT_REPO_SSH"
+fi
+
+# Pure Bash 3.2 path normalizer (handles nonexistent target components on deleted dotfiles).
+norm_path() {
+  local path="$1"
+  local is_abs=0
+  if [[ "$path" == /* ]]; then
+    is_abs=1
+  fi
+  local raw_parts=()
+  IFS='/' read -r -a raw_parts <<< "$path"
+  local parts=()
+  local part
+  if [[ ${#raw_parts[@]} -gt 0 ]]; then
+    for part in "${raw_parts[@]}"; do
+      case "$part" in
+        ''|'.')
+          ;;
+        '..')
+          if [[ ${#parts[@]} -gt 0 && "${parts[$((${#parts[@]} - 1))]}" != ".." ]]; then
+            if [[ ${#parts[@]} -eq 1 ]]; then
+              parts=()
+            else
+              parts=("${parts[@]:0:$((${#parts[@]} - 1))}")
+            fi
+          elif [[ $is_abs -eq 0 ]]; then
+            parts+=("..")
+          fi
+          ;;
+        *)
+          parts+=("$part")
+          ;;
+      esac
+    done
+  fi
+  local joined=""
+  if [[ ${#parts[@]} -gt 0 ]]; then
+    for part in "${parts[@]}"; do
+      if [[ -z "$joined" ]]; then
+        joined="$part"
+      else
+        joined="$joined/$part"
+      fi
+    done
+  fi
+  if [[ $is_abs -eq 1 ]]; then
+    printf '/%s\n' "$joined"
+  else
+    printf '%s\n' "$joined"
+  fi
+}
+
+DOT_DIR_NORM="$(norm_path "$DOT_DIR")"
+HOME_REAL="$(cd "$HOME" && pwd -P)"
+
+is_dot_symlink() {
+  local link="$1"
+  [[ -L "$link" ]] || return 1
+  local target link_dir resolved
+  target="$(readlink "$link")"
+  if [[ "$target" == /* ]]; then
+    resolved="$(norm_path "$target")"
+  else
+    link_dir="$(cd "$(dirname "$link")" 2>/dev/null && pwd -P || norm_path "$(dirname "$link")")"
+    resolved="$(norm_path "$link_dir/$target")"
+  fi
+  [[ "$resolved" == "$DOT_DIR_REAL/"* || "$resolved" == "$DOT_DIR_NORM/"* ]]
+}
+
+backup_path() {
+  local target="$1"
+  local bak="${target}.pre-dot.bak"
+  if [[ -e "$bak" || -L "$bak" ]]; then
+    bak="${target}.pre-dot.$(date +%s).bak"
+    local n=1
+    while [[ -e "$bak" || -L "$bak" ]]; do
+      bak="${target}.pre-dot.$(date +%s).${n}.bak"
+      n=$((n + 1))
+    done
+  fi
+  mv "$target" "$bak"
+  echo "Backed up existing target: $target -> $bak"
+}
+
+# Prune broken symlinks in $HOME dot-locations that point into $DOT_DIR.
+# Scoped strictly to depth-1 $HOME and dot-directories to avoid macOS TCC folders.
+prune_stale_dot_symlinks() {
+  local search_roots=()
+  local candidate existing seen
+  for candidate in "$HOME"/.[!.]*; do
+    [[ -e "$candidate" ]] || continue
+    [[ -d "$candidate" && ! -L "$candidate" ]] || continue
+    [[ "$candidate" == "$DOT_DIR" || "$candidate" == "$DOT_DIR_REAL" ]] && continue
+    case "$(basename "$candidate")" in
+      .Trash|.git|.cache|.npm|.cargo|.rustup|.venv)
+        continue
+        ;;
+    esac
+    search_roots+=("$candidate")
+  done
+  for candidate in "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$HOME/.local"; do
+    [[ -d "$candidate" && ! -L "$candidate" ]] || continue
+    seen=0
+    if [[ ${#search_roots[@]} -gt 0 ]]; then
+      for existing in "${search_roots[@]}"; do
+        if [[ "$existing" == "$candidate" ]]; then
+          seen=1
+          break
+        fi
+      done
+    fi
+    if [[ $seen -eq 0 ]]; then
+      search_roots+=("$candidate")
+    fi
+  done
+
+  local link parent
+  while IFS= read -r -d '' link; do
+    if [[ ! -e "$link" ]] && is_dot_symlink "$link"; then
+      rm -f "$link"
+      parent="$(dirname "$link")"
+      while [[ "$parent" != "$HOME" && "$parent" != "$HOME_REAL" && "$parent" != "/" ]]; do
+        case "$parent" in
+          "$XDG_CONFIG_HOME"|"$XDG_DATA_HOME"|"$XDG_CACHE_HOME"|"$HOME/.local"|"$HOME/.local/bin"|"$HOME/.ssh"|"$XDG_CONFIG_HOME/tmux"|"$XDG_CONFIG_HOME/tmux/plugins")
+            break
+            ;;
+        esac
+        rmdir "$parent" 2>/dev/null || break
+        parent="$(dirname "$parent")"
+      done
+    fi
+  done < <(
+    find "$HOME" -maxdepth 1 -type l -print0 2>/dev/null
+    if [[ ${#search_roots[@]} -gt 0 ]]; then
+      find "${search_roots[@]}" -type l -print0 2>/dev/null
+    fi
+  )
+}
+
+# Back up any non-dot target in $HOME that would block GNU Stow.
+backup_stow_conflicts() {
+  local mode rel cur_rel dst skip_leaf
+  while IFS= read -r -d '' entry; do
+    mode="${entry%% *}"
+    rel="${entry#*	}"
+    # Skip gitlinks (160000) and files excluded by .stow-local-ignore / metadata.
+    [[ "$mode" == "160000" ]] && continue
+    case "$rel" in
+      .DS_Store|*/.DS_Store|.git|.git/*|.gitignore|.init|.macos|.stow-local-ignore|LICENSE|README.md|references|references/*|scripts|scripts/*|skills|skills/*|.tmp-install-*|*/.tmp-install-*|.config/tmux/plugins|.config/tmux/plugins/*)
+        continue
+        ;;
+    esac
+
+    # Ensure intermediate parent path components in $HOME are real dirs (or Stow-owned links).
+    local segs=()
+    IFS='/' read -r -a segs <<< "$rel"
+    skip_leaf=0
+    if [[ ${#segs[@]} -gt 1 ]]; then
+      cur_rel=""
+      local idx=0
+      local limit=$((${#segs[@]} - 1))
+      while [[ $idx -lt $limit ]]; do
+        if [[ -z "$cur_rel" ]]; then
+          cur_rel="${segs[$idx]}"
+        else
+          cur_rel="$cur_rel/${segs[$idx]}"
+        fi
+        dst="$HOME/$cur_rel"
+        if [[ -L "$dst" ]]; then
+          if is_dot_symlink "$dst"; then
+            skip_leaf=1
+            break
+          else
+            backup_path "$dst"
+          fi
+        elif [[ -e "$dst" && ! -d "$dst" ]]; then
+          backup_path "$dst"
+        fi
+        idx=$((idx + 1))
+      done
+    fi
+    [[ $skip_leaf -eq 1 ]] && continue
+
+    dst="$HOME/$rel"
+    if [[ -L "$dst" ]]; then
+      if ! is_dot_symlink "$dst"; then
+        backup_path "$dst"
+      fi
+    elif [[ -e "$dst" ]]; then
+      backup_path "$dst"
+    fi
+  done < <(git -C "$DOT_DIR" ls-files --stage -z)
+}
+
+prune_stale_dot_symlinks
+backup_stow_conflicts
+
+# Stow configuration files into $HOME (never as root).
+"$BREW_DIR/bin/stow" -d "$DOT_DIR" -t "$HOME" -R .
+
+# Install FiraCode Nerd Font idempotently.
+if ! find "$HOME/Library/Fonts" -maxdepth 2 -iname '*FiraCode*' 2>/dev/null | grep -q .; then
+  NERD_FONTS_TMP="$(mktemp -d)"
+  CLEANUP_PATHS+=("$NERD_FONTS_TMP")
+  git clone --filter=blob:none --sparse https://github.com/ryanoasis/nerd-fonts.git "$NERD_FONTS_TMP/nerd-fonts"
+  (
+    cd "$NERD_FONTS_TMP/nerd-fonts"
+    git sparse-checkout set patched-fonts/FiraCode
+    ./install.sh FiraCode
+  )
+fi
+
+# Install or update FZF shell integration idempotently.
+FZF_DIR="$XDG_CONFIG_HOME/fzf"
+if [[ -d "$FZF_DIR/.git" ]]; then
+  git -C "$FZF_DIR" pull --ff-only || echo "Warning: unable to update fzf in $FZF_DIR." >&2
+else
+  if [[ -e "$FZF_DIR" || -L "$FZF_DIR" ]]; then
+    backup_path "$FZF_DIR"
+  fi
+  git clone --depth 1 https://github.com/junegunn/fzf.git "$FZF_DIR"
+fi
+if [[ -x "$FZF_DIR/install" ]]; then
+  "$FZF_DIR/install" --xdg --no-bash --no-fish --key-bindings --completion --no-update-rc
+fi
+
+# Install and update tmux plugins via tpm idempotently.
+TPM_DIR=""
+for candidate in "$BREW_DIR/opt/tpm/share/tpm" "$XDG_CONFIG_HOME/tmux/plugins/tpm"; do
+  if [[ -x "$candidate/bin/install_plugins" ]]; then
+    TPM_DIR="$candidate"
+    break
+  fi
+done
+if [[ -n "$TPM_DIR" ]]; then
+  TMUX_PLUGIN_MANAGER_PATH="$XDG_CONFIG_HOME/tmux/plugins" \
+    "$TPM_DIR/bin/install_plugins" || echo "Warning: tpm install_plugins failed." >&2
+  if [[ -x "$TPM_DIR/bin/update_plugins" ]]; then
+    TMUX_PLUGIN_MANAGER_PATH="$XDG_CONFIG_HOME/tmux/plugins" \
+      "$TPM_DIR/bin/update_plugins" all || echo "Warning: tpm update_plugins failed." >&2
+  fi
+fi
+
+# Set up zsh fallback only if user login shell is bash (macOS defaults to /bin/zsh).
+ZSH_BIN="$BREW_DIR/bin/zsh"
+if [[ -x "$ZSH_BIN" && "${SHELL:-}" == */bash ]]; then
+  if [[ ! -f "$HOME/.bash_profile" ]] || ! grep -qF -- "$ZSH_BIN" "$HOME/.bash_profile"; then
+    printf 'exec "%s" -l\n' "$ZSH_BIN" >> "$HOME/.bash_profile"
+  fi
+fi
+
+# Apply macOS settings and CLI-automatable security defaults idempotently.
+if [[ "$(uname -s)" == "Darwin" && -f "$DOT_DIR/.macos" ]]; then
+  bash "$DOT_DIR/.macos"
+fi

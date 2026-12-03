@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# find-skills-root: Detect the skills root directory for the current repo/environment.
+# Usage:
+#   find-skills-root              # Checks local project candidates; falls back to global or .skills
+#   find-skills-root --project    # Only project-local skills directory
+#   find-skills-root --global     # User global skills root (~/dot/skills, ~/.config/impromptu/skills, or ~/.config/skills)
+
+MODE="auto"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p|--project|--local)
+      MODE="project"
+      shift
+      ;;
+    -g|--global)
+      MODE="global"
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: find-skills-root [--project | --global]"
+      exit 0
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+
+if [[ "$MODE" != "global" ]]; then
+  CANDIDATES=(".skills" "_agents/skills" ".agents/skills" ".cursor/skills" "skills")
+  for candidate in "${CANDIDATES[@]}"; do
+    if [[ -d "${REPO_ROOT}/${candidate}" ]]; then
+      echo "${REPO_ROOT}/${candidate}"
+      exit 0
+    fi
+    if [[ -d "./${candidate}" ]]; then
+      echo "$(pwd)/${candidate}"
+      exit 0
+    fi
+  done
+fi
+
+if [[ "$MODE" == "project" ]]; then
+  if [[ -d "${REPO_ROOT}/.cursor" ]]; then
+    echo "${REPO_ROOT}/.cursor/skills"
+  else
+    echo "${REPO_ROOT}/.skills"
+  fi
+  exit 0
+fi
+
+# Fall back to user global skills root
+for global_cand in \
+  "${HOME}/dot/skills" \
+  "${HOME}/.config/impromptu/skills" \
+  "${HOME}/.config/skills" \
+  "${HOME}/.gemini/config/skills"; do
+  if [[ -d "${global_cand}" ]]; then
+    echo "${global_cand}"
+    exit 0
+  fi
+done
+
+echo "${REPO_ROOT}/.skills"

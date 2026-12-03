@@ -1,0 +1,13 @@
+\.DS_Store
+\.git
+\.gitignore
+\.init
+\.macos
+\.stow-local-ignore
+LICENSE
+README\.md
+references
+scripts
+skills
+\.tmp-install-
+\.config/tmux/plugins

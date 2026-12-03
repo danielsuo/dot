@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "Error: .macos is intended for macOS (Darwin), got $(uname -s)." >&2
+  exit 1
+fi
+
+OPEN_PRIVACY=0
+for arg in ${1+"$@"}; do
+  case "$arg" in
+    --open-privacy)
+      OPEN_PRIVACY=1
+      ;;
+    -h|--help)
+      echo "Usage: .macos [--open-privacy]"
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown argument '$arg'." >&2
+      exit 1
+      ;;
+  esac
+done
+
+APPS_DIR="${DOT_MACOS_APPS_DIR:-/Applications}"
+PAM_SUDO_LOCAL="${DOT_MACOS_PAM_SUDO_LOCAL:-/etc/pam.d/sudo_local}"
+SOCKETFILTERFW="${DOT_MACOS_SOCKETFILTERFW:-/usr/libexec/ApplicationFirewall/socketfilterfw}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dot"
+
+can_sudo() {
+  [[ -t 0 ]] || sudo -n true >/dev/null 2>&1
+}
+
+# 1. Trackpad, keyboard, and Hammerspoon defaults.
+global_changed=0
+if [[ "$(defaults read -g com.apple.swipescrolldirection 2>/dev/null || true)" != "0" ]]; then
+  defaults write -g com.apple.swipescrolldirection -bool false
+  global_changed=1
+fi
+if [[ "$(defaults read -g ApplePressAndHoldEnabled 2>/dev/null || true)" != "0" ]]; then
+  defaults write -g ApplePressAndHoldEnabled -bool false
+  global_changed=1
+fi
+if [[ $global_changed -eq 1 && -x /System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings ]]; then
+  /System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u >/dev/null 2>&1 || true
+fi
+
+defaults write org.hammerspoon.Hammerspoon MJConfigFile "$HOME/.config/hammerspoon/init.lua"
+
+# 2. Dock defaults: auto-hide, clear all pinned/recent icons, smallest size (16px).
+dock_changed=0
+dock_apps="$(defaults read com.apple.dock persistent-apps 2>/dev/null | tr -d '[:space:]' || true)"
+dock_others="$(defaults read com.apple.dock persistent-others 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ "$dock_apps" != "()" ]]; then
+  dock_changed=1
+fi
+if [[ "$dock_others" != "()" ]]; then
+  dock_changed=1
+fi
+if [[ "$(defaults read com.apple.dock autohide 2>/dev/null || true)" != "1" ]]; then
+  dock_changed=1
+fi
+if [[ "$(defaults read com.apple.dock show-recents 2>/dev/null || true)" != "0" ]]; then
+  dock_changed=1
+fi
+if [[ "$(defaults read com.apple.dock tilesize 2>/dev/null || true)" != "16" ]]; then
+  dock_changed=1
+fi
+if [[ "$(defaults read com.apple.dock wvous-br-corner 2>/dev/null || true)" != "0" ]]; then
+  dock_changed=1
+fi
+if [[ "$(defaults read com.apple.dock wvous-br-modifier 2>/dev/null || true)" != "0" ]]; then
+  dock_changed=1
+fi
+
+defaults write com.apple.dock persistent-apps -array
+defaults write com.apple.dock persistent-others -array
+defaults write com.apple.dock autohide -bool true
+defaults write com.apple.dock show-recents -bool false
+defaults write com.apple.dock tilesize -int 16
+defaults write com.apple.dock wvous-br-corner -int 0
+defaults write com.apple.dock wvous-br-modifier -int 0
+
+if [[ $dock_changed -eq 1 ]]; then
+  killall Dock >/dev/null 2>&1 || true
+fi
+
+# 3. Clear Gatekeeper quarantine xattr on installed apps to avoid first-launch prompts.
+QUARANTINE_APPS=(
+  "$APPS_DIR/1Password.app"
+  "$APPS_DIR/Google Chrome.app"
+  "$APPS_DIR/Hammerspoon.app"
+  "$APPS_DIR/Homerow.app"
+  "$APPS_DIR/Karabiner-Elements.app"
+  "$APPS_DIR/Muse.app"
+  "$APPS_DIR/Utilities/Adobe Creative Cloud/ACC/Creative Cloud.app"
+  "$APPS_DIR/WezTerm.app"
+  "$APPS_DIR/Wireshark.app"
+)
+for app in "${QUARANTINE_APPS[@]}"; do
+  if [[ -d "$app" ]] && xattr -p com.apple.quarantine "$app" >/dev/null 2>&1; then
+    if ! xattr -dr com.apple.quarantine "$app" 2>/dev/null; then
+      if can_sudo; then
+        sudo xattr -dr com.apple.quarantine "$app" || echo "Warning: failed to clear quarantine on $app." >&2
+      else
+        echo "Note: run 'sudo xattr -dr com.apple.quarantine \"$app\"' to clear Gatekeeper quarantine." >&2
+      fi
+    fi
+  fi
+done
+
+# 4. Enable Touch ID for sudo via /etc/pam.d/sudo_local (persists across macOS updates).
+if [[ -d "$(dirname "$PAM_SUDO_LOCAL")" ]]; then
+  if ! grep -Eq '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_tid\.so' "$PAM_SUDO_LOCAL" 2>/dev/null; then
+    if can_sudo; then
+      if [[ -f "$PAM_SUDO_LOCAL" ]]; then
+        if [[ -s "$PAM_SUDO_LOCAL" && -n "$(tail -c 1 "$PAM_SUDO_LOCAL" 2>/dev/null || true)" ]]; then
+          printf '\n' | sudo tee -a "$PAM_SUDO_LOCAL" >/dev/null
+        fi
+        printf 'auth       sufficient     pam_tid.so\n' | sudo tee -a "$PAM_SUDO_LOCAL" >/dev/null
+      elif [[ -f "${PAM_SUDO_LOCAL}.template" ]]; then
+        sed 's/^#auth/auth/' "${PAM_SUDO_LOCAL}.template" | sudo tee "$PAM_SUDO_LOCAL" >/dev/null
+        if ! grep -Eq '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_tid\.so' "$PAM_SUDO_LOCAL" 2>/dev/null; then
+          printf 'auth       sufficient     pam_tid.so\n' | sudo tee -a "$PAM_SUDO_LOCAL" >/dev/null
+        fi
+      else
+        printf '# sudo_local: local config file which survives system update and is included for sudo\nauth       sufficient     pam_tid.so\n' \
+          | sudo tee "$PAM_SUDO_LOCAL" >/dev/null
+      fi
+    else
+      echo "Note: non-interactive stdin; run 'sudo tee -a $PAM_SUDO_LOCAL' with 'auth sufficient pam_tid.so' to enable Touch ID for sudo." >&2
+    fi
+  fi
+fi
+
+# 5. Enable macOS Application Firewall via socketfilterfw.
+if [[ -x "$SOCKETFILTERFW" ]]; then
+  fw_state="$("$SOCKETFILTERFW" --getglobalstate 2>/dev/null || true)"
+  if ! printf '%s\n' "$fw_state" | grep -qiE 'enabled|state = [12]'; then
+    if can_sudo; then
+      sudo "$SOCKETFILTERFW" --setglobalstate on >/dev/null || echo "Warning: failed to enable Application Firewall." >&2
+    else
+      echo "Note: non-interactive stdin; run 'sudo $SOCKETFILTERFW --setglobalstate on' to enable Firewall." >&2
+    fi
+  fi
+fi
+
+# 6. SIP-protected Privacy & Security (TCC & DriverKit) deep links.
+# macOS SIP blocks CLI writes to TCC.db (tccutil only resets, never grants) and
+# requires a one-time GUI toggle for DriverKit system extensions (unless MDM-managed).
+PRIVACY_PANES=(
+  "Accessibility (Hammerspoon, Homerow)|x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+  "Input Monitoring (Karabiner-Elements, Hammerspoon)|x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+  "Login Items & Extensions / Driver Extensions (Karabiner VirtualHIDDevice)|x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+  "Screen Recording (optional)|x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+  "Full Disk Access (optional)|x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+)
+
+print_privacy_checklist() {
+  local entry label url
+  echo ""
+  echo "macOS SIP requires one-time GUI approval for TCC & DriverKit permissions:"
+  for entry in "${PRIVACY_PANES[@]}"; do
+    label="${entry%%|*}"
+    url="${entry#*|}"
+    echo "  - $label"
+    echo "    open \"$url\""
+  done
+}
+
+open_privacy_panes() {
+  local entry label url reply=""
+  local core_panes=(
+    "${PRIVACY_PANES[0]}"
+    "${PRIVACY_PANES[1]}"
+    "${PRIVACY_PANES[2]}"
+  )
+  if [[ -t 0 ]]; then
+    for entry in "${core_panes[@]}"; do
+      label="${entry%%|*}"
+      url="${entry#*|}"
+      echo "Opening System Settings: $label"
+      open "$url" || true
+      read -r -p "Press Enter to open next pane (or 'q' to skip remaining): " reply || true
+      if [[ "$reply" == "q" || "$reply" == "Q" ]]; then
+        break
+      fi
+    done
+  else
+    open "${core_panes[0]#*|}" || true
+  fi
+}
+
+mkdir -p "$STATE_DIR"
+PRIVACY_MARKER="$STATE_DIR/privacy-links-opened"
+
+if [[ $OPEN_PRIVACY -eq 1 ]]; then
+  print_privacy_checklist
+  open_privacy_panes
+  touch "$PRIVACY_MARKER"
+elif [[ -t 0 && ! -f "$PRIVACY_MARKER" ]]; then
+  print_privacy_checklist
+  reply=""
+  read -r -p "Open these System Settings Privacy & Security panes one-by-one now? [y/N] " reply || true
+  if [[ "$reply" == "y" || "$reply" == "Y" ]]; then
+    open_privacy_panes
+  fi
+  touch "$PRIVACY_MARKER"
+fi
