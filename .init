@@ -200,7 +200,7 @@ if [[ ! -x "$RUSTUP_BIN" ]]; then
   fi
 fi
 if [[ -x "$RUSTUP_BIN" ]]; then
-  if ! "$RUSTUP_BIN" toolchain list 2>/dev/null | grep -q '^stable'; then
+  if ! "$RUSTUP_BIN" toolchain list 2>/dev/null | grep '^stable' >/dev/null; then
     "$RUSTUP_BIN" toolchain install stable || echo "Warning: rustup toolchain install stable failed; continuing." >&2
   fi
   if ! "$RUSTUP_BIN" show active-toolchain >/dev/null 2>&1; then
@@ -358,7 +358,7 @@ backup_path() {
 }
 
 # Prune broken symlinks in $HOME dot-locations that point into $DOT_DIR.
-# Scoped strictly to depth-1 $HOME and dot-directories to avoid macOS TCC folders.
+# Scoped strictly to depth-1 $HOME and bounded dot-directories to avoid macOS TCC folders and large caches.
 prune_stale_dot_symlinks() {
   local search_roots=()
   local candidate existing seen
@@ -367,7 +367,7 @@ prune_stale_dot_symlinks() {
     [[ -d "$candidate" && ! -L "$candidate" ]] || continue
     [[ "$candidate" == "$DOT_DIR" || "$candidate" == "$DOT_DIR_REAL" ]] && continue
     case "$(basename "$candidate")" in
-      .Trash|.git|.cache|.npm|.cargo|.rustup|.venv)
+      .Trash|.git|.cache|.npm|.cargo|.rustup|.venv|.vscode|.vscode-insiders|.cursor|.antigravity|.orbstack|.docker)
         continue
         ;;
     esac
@@ -407,24 +407,60 @@ prune_stale_dot_symlinks() {
   done < <(
     find "$HOME" -maxdepth 1 -type l -print0 2>/dev/null
     if [[ ${#search_roots[@]} -gt 0 ]]; then
-      find "${search_roots[@]}" -type l -print0 2>/dev/null
+      find "${search_roots[@]}" -maxdepth 6 \
+        -type d \( -name .git -o -name node_modules -o -name lazy -o -name venv -o -name .venv \) -prune \
+        -o -type l -print0 2>/dev/null
     fi
   )
 }
 
+STOW_IGNORE_PATTERNS=()
+load_stow_ignore_patterns() {
+  STOW_IGNORE_PATTERNS=()
+  local ignore_file="$DOT_DIR/.stow-local-ignore"
+  local line
+  if [[ -f "$ignore_file" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      [[ -z "$line" || "$line" == \#* ]] && continue
+      STOW_IGNORE_PATTERNS+=("$line")
+    done < "$ignore_file"
+  fi
+}
+
+is_stow_ignored() {
+  local rel="$1"
+  local pat regex
+  if [[ "$rel" == ".git" || "$rel" == .git/* ]]; then
+    return 0
+  fi
+  if [[ ${#STOW_IGNORE_PATTERNS[@]} -gt 0 ]]; then
+    for pat in "${STOW_IGNORE_PATTERNS[@]}"; do
+      if [[ "$pat" == ^* || "$pat" == *'$' ]]; then
+        regex="$pat"
+      elif [[ "$pat" == *- ]]; then
+        regex="(^|/)${pat}"
+      else
+        regex="(^|/)${pat}(/|$)"
+      fi
+      if [[ "$rel" =~ $regex ]]; then
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
 # Back up any non-dot target in $HOME that would block GNU Stow.
 backup_stow_conflicts() {
+  load_stow_ignore_patterns
   local mode rel cur_rel dst skip_leaf
   while IFS= read -r -d '' entry; do
     mode="${entry%% *}"
     rel="${entry#*	}"
-    # Skip gitlinks (160000) and files excluded by .stow-local-ignore / metadata.
+    # Skip gitlinks (160000) and files excluded by .stow-local-ignore.
     [[ "$mode" == "160000" ]] && continue
-    case "$rel" in
-      .DS_Store|*/.DS_Store|.git|.git/*|.gitignore|.init|.macos|.stow-local-ignore|LICENSE|README.md|references|references/*|scripts|scripts/*|skills|skills/*|.tmp-install-*|*/.tmp-install-*|.config/tmux/plugins|.config/tmux/plugins/*)
-        continue
-        ;;
-    esac
+    is_stow_ignored "$rel" && continue
 
     # Ensure intermediate parent path components in $HOME are real dirs (or Stow-owned links).
     local segs=()
@@ -474,7 +510,7 @@ backup_stow_conflicts
 "$BREW_DIR/bin/stow" -d "$DOT_DIR" -t "$HOME" -R .
 
 # Install FiraCode Nerd Font idempotently.
-if ! find "$HOME/Library/Fonts" -maxdepth 2 -iname '*FiraCode*' 2>/dev/null | grep -q .; then
+if ! find "$HOME/Library/Fonts" -maxdepth 2 -iname '*FiraCode*' 2>/dev/null | grep . >/dev/null; then
   NERD_FONTS_TMP="$(mktemp -d)"
   CLEANUP_PATHS+=("$NERD_FONTS_TMP")
   git clone --filter=blob:none --sparse https://github.com/ryanoasis/nerd-fonts.git "$NERD_FONTS_TMP/nerd-fonts"
