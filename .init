@@ -1,18 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "Error: .init is intended for macOS (Darwin), got $(uname -s)." >&2
-  exit 1
-fi
+OS_NAME="$(uname -s)"
+case "$OS_NAME" in
+  Darwin|Linux) ;;
+  *)
+    echo "Error: .init supports macOS (Darwin) and Linux, got $OS_NAME." >&2
+    exit 1
+    ;;
+esac
 
 CLEANUP_PATHS=()
+_DOT_STARTED_SSH_AGENT=0
 cleanup() {
   local p
   if [[ ${#CLEANUP_PATHS[@]} -gt 0 ]]; then
     for p in "${CLEANUP_PATHS[@]}"; do
       [[ -n "$p" ]] && rm -rf "$p"
     done
+  fi
+  if [[ "$_DOT_STARTED_SSH_AGENT" == "1" && -n "${SSH_AGENT_PID:-}" ]]; then
+    ssh-agent -k >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -39,6 +47,10 @@ resolve_brew() {
     echo "/opt/homebrew/bin/brew"
   elif [[ -x /usr/local/bin/brew ]]; then
     echo "/usr/local/bin/brew"
+  elif [[ -x "$HOME/.linuxbrew/bin/brew" ]]; then
+    echo "$HOME/.linuxbrew/bin/brew"
+  elif [[ -x /home/linuxbrew/.linuxbrew/bin/brew ]]; then
+    echo "/home/linuxbrew/.linuxbrew/bin/brew"
   elif command -v brew >/dev/null 2>&1; then
     command -v brew
   else
@@ -46,14 +58,20 @@ resolve_brew() {
   fi
 }
 
-# Install Homebrew first (also installs Xcode Command Line Tools / git if absent).
+# Install Homebrew on macOS; on Linux, use an existing Linuxbrew installation if present.
+BREW=""
+BREW_DIR=""
 if ! BREW="$(resolve_brew)"; then
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  BREW="$(resolve_brew)"
+  if [[ "$OS_NAME" == "Darwin" ]]; then
+    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    BREW="$(resolve_brew)"
+  fi
 fi
 
-eval "$("$BREW" shellenv)"
-BREW_DIR="${HOMEBREW_PREFIX:-$(dirname "$(dirname "$BREW")")}"
+if [[ -n "$BREW" && -x "$BREW" ]]; then
+  eval "$("$BREW" shellenv)"
+  BREW_DIR="${HOMEBREW_PREFIX:-$(dirname "$(dirname "$BREW")")}"
+fi
 export PATH="$HOME/.local/bin:$CARGO_HOME/bin:$PATH"
 
 # Sync dotfiles repo early and re-exec if .init changed or was launched remotely.
@@ -121,57 +139,107 @@ if [[ "${DOT_INIT_REEXEC:-0}" != "1" && -f "$DOT_DIR/.init" ]]; then
   fi
 fi
 
-# Refresh Homebrew metadata and install/upgrade formulae (arch-aware, idempotent).
-"$BREW" update || echo "Warning: brew update failed; continuing with local metadata." >&2
+# Refresh Homebrew metadata and install/upgrade formulae (OS/arch-aware, idempotent).
+# On Linux, skip brew install/upgrade on custom non-/home/linuxbrew prefixes to avoid slow source builds.
+if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" == "/home/linuxbrew/.linuxbrew" ]]; then
+  "$BREW" update || echo "Warning: brew update failed; continuing with local metadata." >&2
 
-FORMULAE=(
-  bazelisk
-  coreutils
-  fzf
-  gcc
-  gh
-  llvm
-  lua
-  luarocks
-  neovim
-  node
-  oh-my-posh
-  ripgrep
-  stow
-  tmux
-  tpm
-  uv
-  wireguard-tools
-  zsh
-)
-if [[ "$(uname -m)" != "arm64" ]]; then
-  FORMULAE+=(gdb)
-fi
-
-INSTALLED_FORMULAE="$("$BREW" list --formula -1 2>/dev/null || true)"
-MISSING_FORMULAE=()
-for pkg in "${FORMULAE[@]}"; do
-  pkg_name="${pkg##*/}"
-  if ! printf '%s\n' "$INSTALLED_FORMULAE" | grep -qxF -- "$pkg_name"; then
-    MISSING_FORMULAE+=("$pkg")
+  if [[ "$OS_NAME" == "Darwin" ]]; then
+    FORMULAE=(
+      bazelisk
+      coreutils
+      fzf
+      gcc
+      gh
+      llvm
+      lua
+      luarocks
+      neovim
+      node
+      oh-my-posh
+      ripgrep
+      stow
+      tmux
+      tpm
+      uv
+      wireguard-tools
+      zsh
+    )
+    if [[ "$(uname -m)" != "arm64" ]]; then
+      FORMULAE+=(gdb)
+    fi
+  else
+    FORMULAE=(
+      fzf
+      gh
+      lua
+      luarocks
+      neovim
+      node
+      oh-my-posh
+      ripgrep
+      stow
+      tmux
+      uv
+      zsh
+    )
   fi
-done
-if [[ ${#MISSING_FORMULAE[@]} -gt 0 ]]; then
-  "$BREW" install "${MISSING_FORMULAE[@]}"
-fi
 
-OUTDATED_FORMULAE="$("$BREW" outdated --formula --quiet 2>/dev/null || true)"
-UPGRADE_FORMULAE=()
-if [[ -n "$OUTDATED_FORMULAE" ]]; then
+  INSTALLED_FORMULAE="$("$BREW" list --formula -1 2>/dev/null || true)"
+  MISSING_FORMULAE=()
   for pkg in "${FORMULAE[@]}"; do
     pkg_name="${pkg##*/}"
-    if printf '%s\n' "$OUTDATED_FORMULAE" | grep -qxF -- "$pkg_name"; then
-      UPGRADE_FORMULAE+=("$pkg")
+    if ! printf '%s\n' "$INSTALLED_FORMULAE" | grep -qxF -- "$pkg_name"; then
+      MISSING_FORMULAE+=("$pkg")
     fi
   done
+  if [[ ${#MISSING_FORMULAE[@]} -gt 0 ]]; then
+    "$BREW" install "${MISSING_FORMULAE[@]}"
+  fi
+
+  OUTDATED_FORMULAE="$("$BREW" outdated --formula --quiet 2>/dev/null || true)"
+  UPGRADE_FORMULAE=()
+  if [[ -n "$OUTDATED_FORMULAE" ]]; then
+    for pkg in "${FORMULAE[@]}"; do
+      pkg_name="${pkg##*/}"
+      if printf '%s\n' "$OUTDATED_FORMULAE" | grep -qxF -- "$pkg_name"; then
+        UPGRADE_FORMULAE+=("$pkg")
+      fi
+    done
+  fi
+  if [[ ${#UPGRADE_FORMULAE[@]} -gt 0 ]]; then
+    "$BREW" upgrade "${UPGRADE_FORMULAE[@]}"
+  fi
 fi
-if [[ ${#UPGRADE_FORMULAE[@]} -gt 0 ]]; then
-  "$BREW" upgrade "${UPGRADE_FORMULAE[@]}"
+
+# Install uv on Linux if not already present (official prebuilt binary into ~/.local/bin).
+if [[ "$OS_NAME" == "Linux" ]] && ! command -v uv >/dev/null 2>&1; then
+  UV_TMP="$(mktemp -d)"
+  CLEANUP_PATHS+=("$UV_TMP")
+  if curl -LsSf https://astral.sh/uv/install.sh -o "$UV_TMP/uv-install.sh"; then
+    env UV_UNMANAGED_INSTALL="$HOME/.local/bin" sh "$UV_TMP/uv-install.sh" \
+      || echo "Warning: uv installer failed; continuing." >&2
+  else
+    echo "Warning: failed to download uv installer; continuing." >&2
+  fi
+fi
+
+# Install Neovim prebuilt tarball on Linux x86_64 if not already present.
+if [[ "$OS_NAME" == "Linux" && "$(uname -m)" == "x86_64" ]] && ! command -v nvim >/dev/null 2>&1; then
+  NVIM_DIR="$XDG_DATA_HOME/nvim-linux-x86_64"
+  if [[ ! -x "$NVIM_DIR/bin/nvim" ]]; then
+    NVIM_TMP="$(mktemp -d)"
+    CLEANUP_PATHS+=("$NVIM_TMP")
+    if curl -fsSL https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz -o "$NVIM_TMP/nvim.tar.gz"; then
+      tar -xzf "$NVIM_TMP/nvim.tar.gz" -C "$XDG_DATA_HOME" \
+        || echo "Warning: failed to extract neovim tarball; continuing." >&2
+    else
+      echo "Warning: failed to download neovim tarball; continuing." >&2
+    fi
+  fi
+  if [[ -x "$NVIM_DIR/bin/nvim" ]]; then
+    ln -sfn "$NVIM_DIR/bin/nvim" "$HOME/.local/bin/nvim"
+  fi
 fi
 
 # Install and upgrade default Python via uv idempotently (links python/python3 into ~/.local/bin).
@@ -209,38 +277,40 @@ if [[ -x "$RUSTUP_BIN" ]]; then
   "$RUSTUP_BIN" update stable || echo "Warning: rustup update failed; continuing with local toolchain." >&2
 fi
 
-# Install and upgrade casks idempotently.
+# Install and upgrade casks idempotently (macOS only).
 # Note: Adobe Lightroom installs via Adobe Creative Cloud (no brew cask).
 # Meta Muse (Muse.app, https://muse.ai/) requires a signed download (the brew 'muse' cask is disabled).
-CASKS=(
-  1password
-  adobe-creative-cloud
-  claude-code
-  google-chrome
-  hammerspoon
-  homerow
-  karabiner-elements
-  miniforge
-  wezterm
-  wireshark-app
-)
+if [[ "$OS_NAME" == "Darwin" && -n "$BREW" && -x "$BREW" ]]; then
+  CASKS=(
+    1password
+    adobe-creative-cloud
+    claude-code
+    google-chrome
+    hammerspoon
+    homerow
+    karabiner-elements
+    miniforge
+    wezterm
+    wireshark-app
+  )
 
-INSTALLED_CASKS="$("$BREW" list --cask -1 2>/dev/null || true)"
-for cask in "${CASKS[@]}"; do
-  cask_name="${cask##*/}"
-  if ! printf '%s\n' "$INSTALLED_CASKS" | grep -qxF -- "$cask_name"; then
-    "$BREW" install --cask "$cask" || echo "Warning: failed to install cask '$cask' (may already exist in /Applications)." >&2
-  fi
-done
-
-OUTDATED_CASKS="$("$BREW" outdated --cask --quiet 2>/dev/null || true)"
-if [[ -n "$OUTDATED_CASKS" ]]; then
+  INSTALLED_CASKS="$("$BREW" list --cask -1 2>/dev/null || true)"
   for cask in "${CASKS[@]}"; do
     cask_name="${cask##*/}"
-    if printf '%s\n' "$OUTDATED_CASKS" | grep -qxF -- "$cask_name"; then
-      "$BREW" upgrade --cask "$cask" || echo "Warning: failed to upgrade cask '$cask'." >&2
+    if ! printf '%s\n' "$INSTALLED_CASKS" | grep -qxF -- "$cask_name"; then
+      "$BREW" install --cask "$cask" || echo "Warning: failed to install cask '$cask' (may already exist in /Applications)." >&2
     fi
   done
+
+  OUTDATED_CASKS="$("$BREW" outdated --cask --quiet 2>/dev/null || true)"
+  if [[ -n "$OUTDATED_CASKS" ]]; then
+    for cask in "${CASKS[@]}"; do
+      cask_name="${cask##*/}"
+      if printf '%s\n' "$OUTDATED_CASKS" | grep -qxF -- "$cask_name"; then
+        "$BREW" upgrade --cask "$cask" || echo "Warning: failed to upgrade cask '$cask'." >&2
+      fi
+    done
+  fi
 fi
 
 # Set up git & GitHub SSH auth idempotently.
@@ -258,21 +328,26 @@ if [[ ! -f "$HOME/.ssh/id_ed25519" ]]; then
   ssh-keygen -q -C "danielsuo@gmail.com" -t ed25519 -N '' -f "$HOME/.ssh/id_ed25519"
 fi
 if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
-  eval "$(ssh-agent -s)"
+  eval "$(ssh-agent -s)" >/dev/null
+  _DOT_STARTED_SSH_AGENT=1
 fi
 ssh-add --apple-use-keychain "$HOME/.ssh/id_ed25519" 2>/dev/null || ssh-add "$HOME/.ssh/id_ed25519" 2>/dev/null || true
 
-if ! gh auth status -h github.com >/dev/null 2>&1; then
-  if [[ -t 0 ]]; then
-    gh auth login -h github.com -p ssh -w
-  else
-    echo "Note: non-interactive stdin; skipping 'gh auth login'." >&2
+if command -v gh >/dev/null 2>&1; then
+  if ! gh auth status -h github.com >/dev/null 2>&1; then
+    if [[ -t 0 ]]; then
+      gh auth login -h github.com -p ssh -w || echo "Warning: 'gh auth login' did not complete; continuing." >&2
+    else
+      echo "Note: non-interactive stdin; skipping 'gh auth login'." >&2
+    fi
   fi
-fi
 
-if [[ "$(git -C "$DOT_DIR" remote get-url origin 2>/dev/null || true)" == "$DOT_REPO_HTTPS" ]] \
-  && gh auth status -h github.com >/dev/null 2>&1; then
-  git -C "$DOT_DIR" remote set-url origin "$DOT_REPO_SSH"
+  if [[ "$(git -C "$DOT_DIR" remote get-url origin 2>/dev/null || true)" == "$DOT_REPO_HTTPS" ]] \
+    && gh auth status -h github.com >/dev/null 2>&1; then
+    git -C "$DOT_DIR" remote set-url origin "$DOT_REPO_SSH"
+  fi
+else
+  echo "Note: 'gh' not found on PATH; skipping GitHub CLI auth." >&2
 fi
 
 # Pure Bash 3.2 path normalizer (handles nonexistent target components on deleted dotfiles).
@@ -507,10 +582,19 @@ prune_stale_dot_symlinks
 backup_stow_conflicts
 
 # Stow configuration files into $HOME (never as root).
-"$BREW_DIR/bin/stow" -d "$DOT_DIR" -t "$HOME" -R .
+STOW_BIN=""
+if [[ -n "$BREW_DIR" && -x "$BREW_DIR/bin/stow" ]]; then
+  STOW_BIN="$BREW_DIR/bin/stow"
+elif command -v stow >/dev/null 2>&1; then
+  STOW_BIN="$(command -v stow)"
+else
+  echo "Error: GNU Stow not found. Install stow and re-run .init." >&2
+  exit 1
+fi
+"$STOW_BIN" -d "$DOT_DIR" -t "$HOME" -R .
 
-# Install FiraCode Nerd Font idempotently.
-if ! find "$HOME/Library/Fonts" -maxdepth 2 -iname '*FiraCode*' 2>/dev/null | grep . >/dev/null; then
+# Install FiraCode Nerd Font idempotently (macOS GUI terminals).
+if [[ "$OS_NAME" == "Darwin" ]] && ! find "$HOME/Library/Fonts" -maxdepth 2 -iname '*FiraCode*' 2>/dev/null | grep . >/dev/null; then
   NERD_FONTS_TMP="$(mktemp -d)"
   CLEANUP_PATHS+=("$NERD_FONTS_TMP")
   git clone --filter=blob:none --sparse https://github.com/ryanoasis/nerd-fonts.git "$NERD_FONTS_TMP/nerd-fonts"
@@ -518,7 +602,7 @@ if ! find "$HOME/Library/Fonts" -maxdepth 2 -iname '*FiraCode*' 2>/dev/null | gr
     cd "$NERD_FONTS_TMP/nerd-fonts"
     git sparse-checkout set patched-fonts/FiraCode
     ./install.sh FiraCode
-  )
+  ) || echo "Warning: FiraCode Nerd Font installation failed; continuing." >&2
 fi
 
 # Install or update FZF shell integration idempotently.
@@ -532,17 +616,31 @@ else
   git clone --depth 1 https://github.com/junegunn/fzf.git "$FZF_DIR"
 fi
 if [[ -x "$FZF_DIR/install" ]]; then
-  "$FZF_DIR/install" --xdg --no-bash --no-fish --key-bindings --completion --no-update-rc
+  "$FZF_DIR/install" --xdg --no-bash --no-fish --key-bindings --completion --no-update-rc < /dev/null \
+    || echo "Warning: fzf install failed; continuing." >&2
 fi
 
 # Install and update tmux plugins via tpm idempotently.
 TPM_DIR=""
-for candidate in "$BREW_DIR/opt/tpm/share/tpm" "$XDG_CONFIG_HOME/tmux/plugins/tpm"; do
-  if [[ -x "$candidate/bin/install_plugins" ]]; then
+for candidate in ${BREW_DIR:+"$BREW_DIR/opt/tpm/share/tpm"} "$XDG_CONFIG_HOME/tmux/plugins/tpm"; do
+  if [[ -n "$candidate" && -x "$candidate/bin/install_plugins" ]]; then
     TPM_DIR="$candidate"
     break
   fi
 done
+if [[ -z "$TPM_DIR" ]]; then
+  TPM_CLONE_DIR="$XDG_CONFIG_HOME/tmux/plugins/tpm"
+  if [[ -e "$TPM_CLONE_DIR" || -L "$TPM_CLONE_DIR" ]]; then
+    backup_path "$TPM_CLONE_DIR"
+  fi
+  if git clone --depth 1 https://github.com/tmux-plugins/tpm.git "$TPM_CLONE_DIR"; then
+    TPM_DIR="$TPM_CLONE_DIR"
+  else
+    echo "Warning: unable to clone tpm into $TPM_CLONE_DIR." >&2
+  fi
+elif [[ -d "$XDG_CONFIG_HOME/tmux/plugins/tpm/.git" ]]; then
+  git -C "$XDG_CONFIG_HOME/tmux/plugins/tpm" pull --ff-only || echo "Warning: unable to update tpm." >&2
+fi
 if [[ -n "$TPM_DIR" ]]; then
   TMUX_PLUGIN_MANAGER_PATH="$XDG_CONFIG_HOME/tmux/plugins" \
     "$TPM_DIR/bin/install_plugins" || echo "Warning: tpm install_plugins failed." >&2
@@ -553,14 +651,24 @@ if [[ -n "$TPM_DIR" ]]; then
 fi
 
 # Set up zsh fallback only if user login shell is bash (macOS defaults to /bin/zsh).
-ZSH_BIN="$BREW_DIR/bin/zsh"
-if [[ -x "$ZSH_BIN" && "${SHELL:-}" == */bash ]]; then
+ZSH_BIN=""
+if [[ -n "$BREW_DIR" && -x "$BREW_DIR/bin/zsh" ]]; then
+  ZSH_BIN="$BREW_DIR/bin/zsh"
+elif command -v zsh >/dev/null 2>&1; then
+  ZSH_BIN="$(command -v zsh)"
+fi
+if [[ -n "$ZSH_BIN" && -x "$ZSH_BIN" && "${SHELL:-}" == */bash ]]; then
   if [[ ! -f "$HOME/.bash_profile" ]] || ! grep -qF -- "$ZSH_BIN" "$HOME/.bash_profile"; then
-    printf 'exec "%s" -l\n' "$ZSH_BIN" >> "$HOME/.bash_profile"
+    {
+      printf 'if [[ $- == *i* ]]; then\n'
+      printf '  export SHELL="%s"\n' "$ZSH_BIN"
+      printf '  exec "%s" -l\n' "$ZSH_BIN"
+      printf 'fi\n'
+    } >> "$HOME/.bash_profile"
   fi
 fi
 
 # Apply macOS settings and CLI-automatable security defaults idempotently.
-if [[ "$(uname -s)" == "Darwin" && -f "$DOT_DIR/.macos" ]]; then
+if [[ "$OS_NAME" == "Darwin" && -f "$DOT_DIR/.macos" ]]; then
   bash "$DOT_DIR/.macos"
 fi

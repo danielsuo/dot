@@ -179,7 +179,7 @@ export IPYTHONDIR=~/.config/ipython
 ################################################################################
 # FZF
 ################################################################################
-[ -f ~/.config/fzf/fzf.zsh ] && source ~/.config/fzf/fzf.zsh
+[[ -t 0 && -o zle && -f ~/.config/fzf/fzf.zsh ]] && source ~/.config/fzf/fzf.zsh
 export FZF_CTRL_R_OPTS="
   --prompt 'History > '
   --preview 'echo {}' --preview-window up:3:hidden:wrap
@@ -294,6 +294,7 @@ sync_date() {
   sync_dirs "$HOME/Pictures/$1" "/Volumes/homes/${USER:-dsuo}/Photos/$1"
 }
 
+[[ -f ~/.zshrc.local ]] && source ~/.zshrc.local
 [[ -f ~/.google.zshrc ]] && source ~/.google.zshrc
 
 
