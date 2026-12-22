@@ -89,11 +89,13 @@ fi
 # 3. Clear Gatekeeper quarantine xattr on installed apps to avoid first-launch prompts.
 QUARANTINE_APPS=(
   "$APPS_DIR/1Password.app"
+  "$APPS_DIR/Antigravity.app"
   "$APPS_DIR/Google Chrome.app"
   "$APPS_DIR/Hammerspoon.app"
   "$APPS_DIR/Homerow.app"
   "$APPS_DIR/Karabiner-Elements.app"
   "$APPS_DIR/Muse.app"
+  "$APPS_DIR/Rex.app"
   "$APPS_DIR/Utilities/Adobe Creative Cloud/ACC/Creative Cloud.app"
   "$APPS_DIR/WezTerm.app"
   "$APPS_DIR/Wireshark.app"

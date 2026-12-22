@@ -147,10 +147,12 @@ if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" ==
   if [[ "$OS_NAME" == "Darwin" ]]; then
     FORMULAE=(
       bazelisk
+      cargo-mutants
       coreutils
       fzf
       gcc
       gh
+      jq
       llvm
       lua
       luarocks
@@ -161,6 +163,7 @@ if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" ==
       stow
       tmux
       tpm
+      typescript
       uv
       wireguard-tools
       zsh
@@ -170,8 +173,10 @@ if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" ==
     fi
   else
     FORMULAE=(
+      cargo-mutants
       fzf
       gh
+      jq
       lua
       luarocks
       neovim
@@ -180,6 +185,7 @@ if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" ==
       ripgrep
       stow
       tmux
+      typescript
       uv
       zsh
     )
@@ -242,6 +248,84 @@ if [[ "$OS_NAME" == "Linux" && "$(uname -m)" == "x86_64" ]] && ! command -v nvim
   fi
 fi
 
+# Install/upgrade Node.js >= 22 LTS on Linux if missing or older than v22.
+node_major_version() {
+  local ver
+  ver="$(node -v 2>/dev/null || true)"
+  ver="${ver#v}"
+  printf '%s\n' "${ver%%.*}"
+}
+
+if [[ "$OS_NAME" == "Linux" ]]; then
+  NODE_MAJOR="$(node_major_version)"
+  if [[ -z "$NODE_MAJOR" || ! "$NODE_MAJOR" =~ ^[0-9]+$ || "$NODE_MAJOR" -lt 22 ]]; then
+    NODE_ARCH=""
+    case "$(uname -m)" in
+      x86_64|amd64) NODE_ARCH="x64" ;;
+      arm64|aarch64) NODE_ARCH="arm64" ;;
+    esac
+    if [[ -n "$NODE_ARCH" ]]; then
+      NODE_BASE_URL="${DOT_NODE_BASE_URL:-https://nodejs.org/dist/latest-v22.x}"
+      NODE_TMP="$(mktemp -d)"
+      CLEANUP_PATHS+=("$NODE_TMP")
+      if curl -fsSL "$NODE_BASE_URL/SHASUMS256.txt" -o "$NODE_TMP/SHASUMS256.txt"; then
+        NODE_TARBALL="$(awk -v suffix="-linux-${NODE_ARCH}.tar.gz" '$2 ~ suffix "$" { print $2; exit }' "$NODE_TMP/SHASUMS256.txt")"
+        NODE_SHA="$(awk -v f="$NODE_TARBALL" '$2 == f { print $1; exit }' "$NODE_TMP/SHASUMS256.txt")"
+        if [[ -n "$NODE_TARBALL" && -n "$NODE_SHA" ]] \
+          && curl -fsSL "$NODE_BASE_URL/$NODE_TARBALL" -o "$NODE_TMP/$NODE_TARBALL"; then
+          ACTUAL_SHA="$(sha256sum "$NODE_TMP/$NODE_TARBALL" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA" == "$NODE_SHA" ]]; then
+            NODE_INSTALL_DIR="$XDG_DATA_HOME/node-linux-${NODE_ARCH}"
+            rm -rf "$NODE_INSTALL_DIR"
+            mkdir -p "$NODE_INSTALL_DIR"
+            if tar -xzf "$NODE_TMP/$NODE_TARBALL" -C "$NODE_INSTALL_DIR" --strip-components=1; then
+              for bin_name in node npm npx corepack; do
+                if [[ -x "$NODE_INSTALL_DIR/bin/$bin_name" ]]; then
+                  ln -sfn "$NODE_INSTALL_DIR/bin/$bin_name" "$HOME/.local/bin/$bin_name"
+                fi
+              done
+              hash -r 2>/dev/null || true
+            else
+              echo "Warning: failed to extract Node.js tarball; continuing." >&2
+            fi
+          else
+            echo "Warning: Node.js SHA256 verification failed; continuing." >&2
+          fi
+        else
+          echo "Warning: failed to download Node.js tarball; continuing." >&2
+        fi
+      else
+        echo "Warning: failed to download Node.js SHASUMS256.txt; continuing." >&2
+      fi
+    fi
+  fi
+fi
+
+# Ensure Linux Impromptu dev prerequisites (C toolchain, jq, ripgrep, python3-websockets) when passwordless sudo is available.
+if [[ "$OS_NAME" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
+  LINUX_APT_PKGS=()
+  if ! command -v cc >/dev/null 2>&1; then
+    LINUX_APT_PKGS+=(build-essential)
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    LINUX_APT_PKGS+=(jq)
+  fi
+  if ! command -v rg >/dev/null 2>&1; then
+    LINUX_APT_PKGS+=(ripgrep)
+  fi
+  if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import websockets' >/dev/null 2>&1; then
+    LINUX_APT_PKGS+=(python3-websockets)
+  fi
+  if [[ ${#LINUX_APT_PKGS[@]} -gt 0 ]]; then
+    if sudo -n true 2>/dev/null; then
+      (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq --no-install-recommends "${LINUX_APT_PKGS[@]}") \
+        || echo "Warning: apt-get install (${LINUX_APT_PKGS[*]}) failed; continuing." >&2
+    else
+      echo "Note: skipping apt-get install (${LINUX_APT_PKGS[*]}) without passwordless sudo." >&2
+    fi
+  fi
+fi
+
 # Install and upgrade default Python via uv idempotently (links python/python3 into ~/.local/bin).
 if command -v uv >/dev/null 2>&1; then
   uv python install --default || echo "Warning: uv python install failed; continuing." >&2
@@ -250,7 +334,7 @@ else
   echo "Warning: uv not found on PATH; skipping uv Python installation." >&2
 fi
 
-# Install and update Rust toolchain (stable) via rustup idempotently (no dual toolchains).
+# Install and update Rust toolchain (stable + clippy + rustfmt) via rustup idempotently.
 RUSTUP_INIT_URL="${DOT_RUSTUP_INIT_URL:-https://sh.rustup.rs}"
 RUSTUP_BIN="$CARGO_HOME/bin/rustup"
 if [[ ! -x "$RUSTUP_BIN" ]]; then
@@ -275,6 +359,69 @@ if [[ -x "$RUSTUP_BIN" ]]; then
     "$RUSTUP_BIN" default stable || echo "Warning: rustup default stable failed; continuing." >&2
   fi
   "$RUSTUP_BIN" update stable || echo "Warning: rustup update failed; continuing with local toolchain." >&2
+  "$RUSTUP_BIN" component add clippy rustfmt || echo "Warning: rustup component add clippy rustfmt failed; continuing." >&2
+fi
+
+# Install global TypeScript compiler and OpenAI Codex CLI via npm on Linux when missing.
+if [[ "$OS_NAME" == "Linux" ]] && command -v npm >/dev/null 2>&1; then
+  if ! command -v tsc >/dev/null 2>&1; then
+    npm install -g --prefix "$HOME/.local" --no-audit --no-fund typescript \
+      || echo "Warning: npm install typescript failed; continuing." >&2
+  fi
+  if ! command -v codex >/dev/null 2>&1; then
+    npm install -g --prefix "$HOME/.local" --no-audit --no-fund @openai/codex \
+      || echo "Warning: npm install @openai/codex failed; continuing." >&2
+  fi
+  hash -r 2>/dev/null || true
+fi
+
+# Install Claude Code, Antigravity CLI, and Rex server binary on Linux idempotently.
+if [[ "$OS_NAME" == "Linux" ]]; then
+  if ! command -v claude >/dev/null 2>&1; then
+    CLAUDE_INSTALL_URL="${DOT_CLAUDE_INSTALL_URL:-https://claude.ai/install.sh}"
+    CLAUDE_TMP="$(mktemp -d)"
+    CLEANUP_PATHS+=("$CLAUDE_TMP")
+    if curl -fsSL "$CLAUDE_INSTALL_URL" -o "$CLAUDE_TMP/claude-install.sh"; then
+      bash "$CLAUDE_TMP/claude-install.sh" \
+        || echo "Warning: Claude Code installer failed; continuing." >&2
+    else
+      echo "Warning: failed to download Claude Code installer; continuing." >&2
+    fi
+  fi
+
+  if ! command -v agy >/dev/null 2>&1; then
+    AGY_INSTALL_URL="${DOT_AGY_INSTALL_URL:-https://antigravity.google/cli/install.sh}"
+    AGY_TMP="$(mktemp -d)"
+    CLEANUP_PATHS+=("$AGY_TMP")
+    if curl -fsSL "$AGY_INSTALL_URL" -o "$AGY_TMP/agy-install.sh"; then
+      bash "$AGY_TMP/agy-install.sh" -d "$HOME/.local/bin" \
+        || echo "Warning: Antigravity CLI installer failed; continuing." >&2
+    else
+      echo "Warning: failed to download Antigravity CLI installer; continuing." >&2
+    fi
+  fi
+
+  if ! command -v rex >/dev/null 2>&1; then
+    REX_ARCH=""
+    case "$(uname -m)" in
+      x86_64|amd64) REX_ARCH="amd64" ;;
+      arm64|aarch64) REX_ARCH="arm64" ;;
+    esac
+    if [[ -n "$REX_ARCH" ]]; then
+      REX_BASE_URL="${DOT_REX_BASE_URL:-https://blob.superlogical.com/download/rex/stable/latest}"
+      REX_TMP="$(mktemp -d)"
+      CLEANUP_PATHS+=("$REX_TMP")
+      echo "Note: Rex GUI desktop app is macOS-only; installing Rex server binary for Linux ($REX_ARCH)."
+      if curl -fsSL "$REX_BASE_URL/rex-linux-${REX_ARCH}.tar.gz" -o "$REX_TMP/rex.tar.gz" \
+        && tar -xzf "$REX_TMP/rex.tar.gz" -C "$REX_TMP" rex \
+        && [[ -f "$REX_TMP/rex" ]]; then
+        chmod 755 "$REX_TMP/rex"
+        mv -f "$REX_TMP/rex" "$HOME/.local/bin/rex"
+      else
+        echo "Warning: failed to install Rex server binary for Linux; continuing." >&2
+      fi
+    fi
+  fi
 fi
 
 # Install and upgrade casks idempotently (macOS only).
@@ -284,12 +431,16 @@ if [[ "$OS_NAME" == "Darwin" && -n "$BREW" && -x "$BREW" ]]; then
   CASKS=(
     1password
     adobe-creative-cloud
+    antigravity
+    antigravity-cli
     claude-code
+    codex
     google-chrome
     hammerspoon
     homerow
     karabiner-elements
     miniforge
+    rex-app
     wezterm
     wireshark-app
   )
@@ -587,7 +738,30 @@ if [[ -n "$BREW_DIR" && -x "$BREW_DIR/bin/stow" ]]; then
   STOW_BIN="$BREW_DIR/bin/stow"
 elif command -v stow >/dev/null 2>&1; then
   STOW_BIN="$(command -v stow)"
-else
+elif [[ "$OS_NAME" == "Linux" ]]; then
+  if sudo -n true 2>/dev/null; then
+    (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq stow) || true
+  fi
+  if ! command -v stow >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1 && command -v perl >/dev/null 2>&1; then
+    STOW_TMP="$(mktemp -d)"
+    CLEANUP_PATHS+=("$STOW_TMP")
+    mkdir -p "$STOW_TMP/dl" "$STOW_TMP/pkg" "$HOME/.local/bin" "$HOME/.local/share/perl5"
+    if (cd "$STOW_TMP/dl" && apt-get download stow >/dev/null 2>&1); then
+      dpkg-deb -x "$STOW_TMP"/dl/stow_*.deb "$STOW_TMP/pkg"
+      if [[ -f "$STOW_TMP/pkg/usr/bin/stow" && -f "$STOW_TMP/pkg/usr/share/perl5/Stow.pm" ]]; then
+        cp -R "$STOW_TMP/pkg/usr/share/perl5/." "$HOME/.local/share/perl5/"
+        perl -pe 's{^#!/usr/bin/perl.*$}{$&\nuse lib "$ENV{HOME}/.local/share/perl5";}' \
+          "$STOW_TMP/pkg/usr/bin/stow" > "$HOME/.local/bin/stow.tmp.$$"
+        chmod 755 "$HOME/.local/bin/stow.tmp.$$"
+        mv -f "$HOME/.local/bin/stow.tmp.$$" "$HOME/.local/bin/stow"
+      fi
+    fi
+  fi
+  if command -v stow >/dev/null 2>&1; then
+    STOW_BIN="$(command -v stow)"
+  fi
+fi
+if [[ -z "$STOW_BIN" ]]; then
   echo "Error: GNU Stow not found. Install stow and re-run .init." >&2
   exit 1
 fi
