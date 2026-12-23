@@ -85,7 +85,12 @@ if [[ $global_changed -eq 1 && -x /System/Library/PrivateFrameworks/SystemAdmini
   /System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u >/dev/null 2>&1 || true
 fi
 
-defaults write org.hammerspoon.Hammerspoon MJConfigFile "$HOME/.config/hammerspoon/init.lua"
+hammerspoon_cfg="$HOME/.config/hammerspoon/init.lua"
+hammerspoon_cfg_changed=0
+if [[ "$(defaults read org.hammerspoon.Hammerspoon MJConfigFile 2>/dev/null || true)" != "$hammerspoon_cfg" ]]; then
+  defaults write org.hammerspoon.Hammerspoon MJConfigFile "$hammerspoon_cfg"
+  hammerspoon_cfg_changed=1
+fi
 
 # 2. Dock defaults: auto-hide, clear all pinned/recent icons, smallest size (16px).
 dock_changed=0
@@ -209,6 +214,29 @@ clear_app_quarantine() {
 for app in "${QUARANTINE_APPS[@]}"; do
   clear_app_quarantine "$app"
 done
+
+# Reload running Hammerspoon so MJConfigFile and updated init.lua take effect immediately.
+if command -v pgrep >/dev/null 2>&1 && pgrep -xq Hammerspoon >/dev/null 2>&1; then
+  hs_cli=""
+  for hs_candidate in "$APPS_DIR/Hammerspoon.app/Contents/Frameworks/hs/hs" "$HOME/Applications/Hammerspoon.app/Contents/Frameworks/hs/hs"; do
+    if [[ -x "$hs_candidate" ]]; then
+      hs_cli="$hs_candidate"
+      break
+    fi
+  done
+  if [[ $hammerspoon_cfg_changed -eq 0 && -n "$hs_cli" ]] && "$hs_cli" -c "hs.reload()" >/dev/null 2>&1; then
+    :
+  else
+    osascript -e 'tell application "Hammerspoon" to quit' >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6; do
+      pgrep -xq Hammerspoon >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    if command -v open >/dev/null 2>&1; then
+      open -ga Hammerspoon >/dev/null 2>&1 || true
+    fi
+  fi
+fi
 
 # 4. Enable Touch ID for sudo via /etc/pam.d/sudo_local (persists across macOS updates).
 if [[ -d "$(dirname "$PAM_SUDO_LOCAL")" ]]; then

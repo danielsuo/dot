@@ -13,22 +13,26 @@ end
 
 -- Window management
 local move_window_to_next_screen = function()
-	-- get the focused window
 	local win = hs.window.focusedWindow()
-	-- get the screen where the focused window is displayed, a.k.a. current screen
+	if not win then
+		return
+	end
 	local screen = win:screen()
-	-- compute the unitRect of the focused window relative to the current screen
-	-- and move the window to the next screen setting the same unitRect
+	if not screen then
+		return
+	end
 	win:move(win:frame():toUnitRect(screen:frame()), screen:next(), true, 0)
 end
 
 local move_window_to_prev_screen = function()
-	-- get the focused window
 	local win = hs.window.focusedWindow()
-	-- get the screen where the focused window is displayed, a.k.a. current screen
+	if not win then
+		return
+	end
 	local screen = win:screen()
-	-- compute the unitRect of the focused window relative to the current screen
-	-- and move the window to the next screen setting the same unitRect
+	if not screen then
+		return
+	end
 	win:move(win:frame():toUnitRect(screen:frame()), screen:previous(), true, 0)
 end
 
@@ -57,27 +61,37 @@ local moveWindowToPosition = function(cell, window)
 	end
 	if window then
 		local screen = window:screen()
-		hs.grid.set(window, cell, screen)
+		if screen then
+			hs.grid.set(window, cell, screen)
+		end
 	end
 end
 
 -- Multimedia
 local change_volume = function(diff)
 	return function()
-		local current = hs.audiodevice.defaultOutputDevice():volume()
+		local dev = hs.audiodevice.defaultOutputDevice()
+		if not dev then
+			return
+		end
+		local current = dev:volume()
 		local new = math.min(100, math.max(0, math.floor(current + diff)))
 		if new > 0 then
-			hs.audiodevice.defaultOutputDevice():setMuted(false)
+			dev:setMuted(false)
 		end
 		hs.alert.closeAll(0.0)
 		hs.alert.show("Volume " .. new .. "%", {}, 0.5)
-		hs.audiodevice.defaultOutputDevice():setVolume(new)
+		dev:setVolume(new)
 	end
 end
 
 local toggle_mute = function()
-	local mute = not hs.audiodevice.defaultOutputDevice():muted()
-	hs.audiodevice.defaultOutputDevice():setMuted(mute)
+	local dev = hs.audiodevice.defaultOutputDevice()
+	if not dev then
+		return
+	end
+	local mute = not dev:muted()
+	dev:setMuted(mute)
 	hs.alert.closeAll(0.0)
 	if mute then
 		hs.alert.show("Muted")
@@ -98,11 +112,6 @@ end
 -- although I also use it to create 'universal' local bindings inspired by
 -- Shawn Blanc's OopsieThings.
 -- https://thesweetsetup.com/oopsiethings-applescript-for-things-on-mac/
---
--- Optional:
--- Hyper hooks into Headspace's block lists. If you configure a space using
--- Headspace, it'll block launching apps that are currently on the blocked
--- lists via hs.settings.
 
 local hyper = hs.hotkey.modal.new({}, nil)
 
@@ -134,75 +143,6 @@ end
 -- Set the key you want to be HYPER to F19 in karabiner or keyboard
 -- Bind the Hyper key to the hammerspoon modal
 hs.hotkey.bind({}, "F19", hyper.pressed, hyper.released)
-
-hyper.allowed = function(app)
-	if app.tags then
-		if hs.settings.get("only") then
-			return hs.fnutils.some(hs.settings.get("only"), function(tag)
-				return hs.fnutils.contains(app.tags, tag)
-			end)
-		else
-			if hs.settings.get("never") then
-				return hs.fnutils.every(hs.settings.get("never"), function(tag)
-					return not hs.fnutils.contains(app.tags, tag)
-				end)
-			end
-		end
-	end
-	return true
-end
-
-hyper.launch = function(app)
-	if hyper.allowed(app) then
-		hs.application.launchOrFocusByBundleID(app.bundleID)
-	else
-		hs.notify.show("Blocked " .. app.bundleID, "You have to switch headspaces", "")
-	end
-end
-
--- Expects a configuration table with an applications key that has the
--- following form:
--- config_table.applications = {
---   ['com.culturedcode.ThingsMac'] = {
---     bundleID = 'com.culturedcode.ThingsMac',
---     hyper_key = 't',
---     tags = {'#planning', '#review'},
---     local_bindings = {',', '.'}
---   },
--- }
-hyper.start = function(config_table)
-	-- Use the hyper key with the application config to use the `hyper_key`
-	for _, app in pairs(config_table.applications) do
-		-- Apps that I want to jump to
-		if app.hyper_key then
-			hyper:bind({}, app.hyper_key, function()
-				hyper.key_pressed_in_modal = true
-				hyper.launch(app)
-			end)
-		end
-
-		-- I use hyper to power some shortcuts in different apps If the app is closed
-		-- and I press the shortcut, open the app and send the shortcut, otherwise
-		-- just send the shortcut.
-		if app.local_bindings then
-			for _, key in pairs(app.local_bindings) do
-				hyper:bind({}, key, nil, function()
-					hyper.key_pressed_in_modal = true
-					if hs.application.find(app.bundleID) then
-						hs.eventtap.keyStroke({ "cmd", "alt", "shift", "ctrl" }, key)
-					else
-						hyper.launch(app)
-						hs.timer.waitWhile(function()
-							return hs.application.find(app.bundleID) == nil
-						end, function()
-							hs.eventtap.keyStroke({ "cmd", "alt", "shift", "ctrl" }, key)
-						end)
-					end
-				end)
-			end
-		end
-	end
-end
 
 hyper:bind({}, "A", launch_app("Activity Monitor"))
 hyper:bind({}, "B", launch_app("Beekeeper"))
@@ -310,5 +250,8 @@ readline_app_watcher = hs.application.watcher
 	end)
 	:start()
 
+if hs.accessibilityState and not hs.accessibilityState() then
+	hs.alert.show("Hammerspoon needs Accessibility permission for window management")
+end
 hs.alert.show("Secure Input: " .. tostring(hs.eventtap.isSecureInputEnabled()))
 

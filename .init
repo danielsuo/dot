@@ -77,11 +77,12 @@ export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 
 # Pre-create base XDG/local directories so GNU Stow links individual configs
-# rather than folding ~/.config, ~/.local, or tmux plugin state into ~/dot.
+# rather than folding ~/.config, ~/.local, karabiner, or tmux plugin state into ~/dot.
 mkdir -p \
   "$XDG_CONFIG_HOME" \
   "$XDG_DATA_HOME" \
   "$XDG_CACHE_HOME" \
+  "$XDG_CONFIG_HOME/karabiner" \
   "$XDG_CONFIG_HOME/tmux/plugins" \
   "$HOME/.local/bin"
 
@@ -796,6 +797,10 @@ backup_stow_conflicts() {
 
 prune_stale_dot_symlinks
 backup_stow_conflicts
+if is_dot_symlink "$XDG_CONFIG_HOME/karabiner"; then
+  rm -f "$XDG_CONFIG_HOME/karabiner"
+fi
+mkdir -p "$XDG_CONFIG_HOME/karabiner"
 
 # Stow configuration files into $HOME (never as root).
 STOW_BIN=""
