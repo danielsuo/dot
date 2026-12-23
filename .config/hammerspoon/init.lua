@@ -301,7 +301,7 @@ enable_readline_hotkeys()
 readline_app_watcher = hs.application.watcher
 	.new(function(appName, eventType, appObject)
 		if eventType == hs.application.watcher.activated then
-			if appName == "WezTerm" then
+			if appName == "Rex" then
 				disable_readline_hotkeys()
 			else
 				enable_readline_hotkeys()

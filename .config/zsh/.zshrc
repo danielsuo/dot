@@ -74,7 +74,7 @@ alias vo="nvim ~/.config/oh-my-posh/config.toml"
 alias vt="nvim ~/.config/tmux/tmux.conf"
 alias vh="nvim ~/.config/herdr/config.toml"
 alias vv="nvim ~/.config/nvim/init.lua"
-alias vw="nvim ~/.config/wezterm/wezterm.lua"
+alias vr="nvim ~/.config/rex/init.lua"
 alias vz="nvim ~/.config/zsh/.zshrc"
 alias vg="nvim ~/.config/ghostty/config"
 

@@ -126,28 +126,88 @@ if [[ $dock_changed -eq 1 ]]; then
 fi
 
 # 3. Clear Gatekeeper quarantine xattr on installed apps to avoid first-launch prompts.
-QUARANTINE_APPS=(
-  "$APPS_DIR/1Password.app"
-  "$APPS_DIR/Antigravity.app"
-  "$APPS_DIR/Google Chrome.app"
-  "$APPS_DIR/Hammerspoon.app"
-  "$APPS_DIR/Karabiner-Elements.app"
-  "$APPS_DIR/Muse.app"
-  "$APPS_DIR/Rex.app"
-  "$APPS_DIR/Utilities/Adobe Creative Cloud/ACC/Creative Cloud.app"
-  "$APPS_DIR/WezTerm.app"
-  "$APPS_DIR/Wireshark.app"
+QUARANTINE_APP_NAMES=(
+  "1Password.app"
+  "Antigravity.app"
+  "Google Chrome.app"
+  "Hammerspoon.app"
+  "Karabiner-Elements.app"
+  "Muse.app"
+  "Rex.app"
+  "Utilities/Adobe Creative Cloud/ACC/Creative Cloud.app"
+  "Wireshark.app"
 )
-for app in "${QUARANTINE_APPS[@]}"; do
-  if [[ -d "$app" ]] && xattr -p com.apple.quarantine "$app" >/dev/null 2>&1; then
-    if ! xattr -dr com.apple.quarantine "$app" 2>/dev/null; then
-      if can_sudo; then
-        sudo -n xattr -dr com.apple.quarantine "$app" < /dev/null || echo "Warning: failed to clear quarantine on $app." >&2
-      else
-        echo "Note: run 'sudo xattr -dr com.apple.quarantine \"$app\"' to clear Gatekeeper quarantine." >&2
-      fi
+QUARANTINE_SEARCH_DIRS=("$APPS_DIR")
+if [[ -d "$HOME/Applications" && "$HOME/Applications" != "$APPS_DIR" ]]; then
+  QUARANTINE_SEARCH_DIRS+=("$HOME/Applications")
+fi
+QUARANTINE_APPS=()
+for app_dir in "${QUARANTINE_SEARCH_DIRS[@]}"; do
+  for app_name in "${QUARANTINE_APP_NAMES[@]}"; do
+    QUARANTINE_APPS+=("$app_dir/$app_name")
+  done
+done
+
+has_quarantine() {
+  local target="$1"
+  if xattr -p com.apple.quarantine "$target" >/dev/null 2>&1; then
+    return 0
+  fi
+  local xattr_out=""
+  local xattr_rc=0
+  xattr_out="$(xattr -r "$target" 2>/dev/null)" || xattr_rc=$?
+  if printf '%s\n' "$xattr_out" | grep -q 'com\.apple\.quarantine'; then
+    return 0
+  fi
+  if { xattr -rs "$target" 2>/dev/null || true; } | grep -q 'com\.apple\.quarantine'; then
+    return 0
+  fi
+  if [[ $xattr_rc -ne 0 ]] && can_sudo; then
+    if { sudo -n xattr -r "$target" < /dev/null 2>/dev/null || true; } | grep -q 'com\.apple\.quarantine'; then
+      return 0
+    fi
+    if { sudo -n xattr -rs "$target" < /dev/null 2>/dev/null || true; } | grep -q 'com\.apple\.quarantine'; then
+      return 0
     fi
   fi
+  return 1
+}
+
+quarantine_failed=0
+clear_app_quarantine() {
+  local app="$1"
+  [[ -d "$app" ]] || return 0
+  has_quarantine "$app" || return 0
+
+  xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
+  xattr -drs com.apple.quarantine "$app" 2>/dev/null || true
+  if ! has_quarantine "$app"; then
+    return 0
+  fi
+
+  find "$app" -user "${USER:-$(id -un)}" ! -perm -u+w -exec chmod -h u+w {} + 2>/dev/null || true
+  xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
+  xattr -drs com.apple.quarantine "$app" 2>/dev/null || true
+  if ! has_quarantine "$app"; then
+    return 0
+  fi
+
+  if can_sudo; then
+    sudo -n xattr -dr com.apple.quarantine "$app" < /dev/null 2>/dev/null || true
+    sudo -n xattr -drs com.apple.quarantine "$app" < /dev/null 2>/dev/null || true
+    if ! has_quarantine "$app"; then
+      return 0
+    fi
+    quarantine_failed=1
+    echo "Warning: failed to clear quarantine on $app (if Operation not permitted, enable App Management for your terminal in System Settings -> Privacy & Security -> App Management)." >&2
+  else
+    echo "Note: run 'sudo xattr -dr com.apple.quarantine \"$app\"' to clear Gatekeeper quarantine." >&2
+  fi
+  return 0
+}
+
+for app in "${QUARANTINE_APPS[@]}"; do
+  clear_app_quarantine "$app"
 done
 
 # 4. Enable Touch ID for sudo via /etc/pam.d/sudo_local (persists across macOS updates).
@@ -192,6 +252,7 @@ fi
 PRIVACY_PANES=(
   "Accessibility (Hammerspoon)|x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
   "Input Monitoring (Karabiner-Elements, Hammerspoon)|x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+  "App Management (Homebrew cask updates & quarantine clearing)|x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"
   "Login Items & Extensions / Driver Extensions (Karabiner VirtualHIDDevice)|x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
   "Screen Recording (optional)|x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
   "Full Disk Access (optional)|x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
@@ -222,4 +283,6 @@ if [[ $OPEN_PRIVACY -eq 1 || ! -f "$PRIVACY_MARKER" ]]; then
   print_privacy_checklist
   open_privacy_panes
   touch "$PRIVACY_MARKER"
+elif [[ $quarantine_failed -eq 1 ]] && command -v open >/dev/null 2>&1; then
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles" >/dev/null 2>&1 || true
 fi

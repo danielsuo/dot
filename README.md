@@ -12,4 +12,4 @@ Once cloned, you can also re-run locally:
 ~/dot/.init
 ```
 
-Includes dotfiles (`zsh`, `tmux`, `neovim`, `wezterm`, `hammerspoon`, `karabiner`), core dev toolchains (`rustup` stable with `clippy`/`rustfmt`, `cargo-mutants`, `node` >= 22, `typescript`/`tsc`, `uv`, `gh`, `jq`, `ripgrep`), and agent/terminal tools (`claude-code`, `antigravity`/`antigravity-cli`, `codex`, `rex`).
+Includes dotfiles (`zsh`, `tmux`, `neovim`, `hammerspoon`, `karabiner`), core dev toolchains (`rustup` stable with `clippy`/`rustfmt`, `cargo-mutants`, `node` >= 22, `typescript`/`tsc`, `uv`, `gh`, `jq`, `ripgrep`), and agent/terminal tools (`claude-code`, `antigravity`/`antigravity-cli`, `codex`, `rex`).

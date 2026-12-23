@@ -493,7 +493,6 @@ if [[ "$OS_NAME" == "Darwin" && -n "$BREW" && -x "$BREW" ]]; then
     karabiner-elements
     miniforge
     rex-app
-    wezterm
     wireshark-app
   )
 
@@ -514,6 +513,18 @@ if [[ "$OS_NAME" == "Darwin" && -n "$BREW" && -x "$BREW" ]]; then
       fi
     done
   fi
+
+  # Clear Rex.app quarantine immediately after cask install/upgrade as well (full sweep also runs in .macos).
+  for rex_app in "${DOT_MACOS_APPS_DIR:-/Applications}/Rex.app" "$HOME/Applications/Rex.app"; do
+    if [[ -d "$rex_app" ]]; then
+      xattr -dr com.apple.quarantine "$rex_app" 2>/dev/null || true
+      xattr -drs com.apple.quarantine "$rex_app" 2>/dev/null || true
+      if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        sudo -n xattr -dr com.apple.quarantine "$rex_app" < /dev/null 2>/dev/null || true
+        sudo -n xattr -drs com.apple.quarantine "$rex_app" < /dev/null 2>/dev/null || true
+      fi
+    fi
+  done
 fi
 
 # Set up git & GitHub SSH auth idempotently.
