@@ -204,15 +204,6 @@ hyper.start = function(config_table)
 	end
 end
 
-local config = {}
-config.applications = {
-	["Homerow"] = {
-		bundleID = "com.superultra.Homerow",
-		local_bindings = { "space" },
-	},
-}
-hyper.start(config)
-
 hyper:bind({}, "A", launch_app("Activity Monitor"))
 hyper:bind({}, "B", launch_app("Beekeeper"))
 hyper:bind({}, "C", launch_app("Google Chrome"))

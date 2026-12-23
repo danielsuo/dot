@@ -28,8 +28,47 @@ PAM_SUDO_LOCAL="${DOT_MACOS_PAM_SUDO_LOCAL:-/etc/pam.d/sudo_local}"
 SOCKETFILTERFW="${DOT_MACOS_SOCKETFILTERFW:-/usr/libexec/ApplicationFirewall/socketfilterfw}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dot"
 
+_DOT_MACOS_SUDO_KEEPALIVE_PID=""
+stop_macos_sudo_keepalive() {
+  if [[ -n "${_DOT_MACOS_SUDO_KEEPALIVE_PID:-}" ]]; then
+    kill "$_DOT_MACOS_SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    wait "$_DOT_MACOS_SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    _DOT_MACOS_SUDO_KEEPALIVE_PID=""
+  fi
+}
+trap stop_macos_sudo_keepalive EXIT
+
+start_macos_sudo_keepalive() {
+  if [[ -n "$_DOT_MACOS_SUDO_KEEPALIVE_PID" ]]; then
+    return 0
+  fi
+  (
+    sleep_pid=""
+    trap '[[ -n "$sleep_pid" ]] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
+    while true; do
+      sudo -n true >/dev/null 2>&1 || exit 0
+      sleep 60 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || exit 0
+      sleep_pid=""
+      kill -0 "$$" 2>/dev/null || exit 0
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  _DOT_MACOS_SUDO_KEEPALIVE_PID=$!
+}
+
+if command -v sudo >/dev/null 2>&1; then
+  if sudo -n true >/dev/null 2>&1; then
+    start_macos_sudo_keepalive
+  elif [[ -t 0 ]]; then
+    if sudo -v; then
+      start_macos_sudo_keepalive
+    fi
+  fi
+fi
+
 can_sudo() {
-  [[ -t 0 ]] || sudo -n true >/dev/null 2>&1
+  command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1
 }
 
 # 1. Trackpad, keyboard, and Hammerspoon defaults.
@@ -92,7 +131,6 @@ QUARANTINE_APPS=(
   "$APPS_DIR/Antigravity.app"
   "$APPS_DIR/Google Chrome.app"
   "$APPS_DIR/Hammerspoon.app"
-  "$APPS_DIR/Homerow.app"
   "$APPS_DIR/Karabiner-Elements.app"
   "$APPS_DIR/Muse.app"
   "$APPS_DIR/Rex.app"
@@ -104,7 +142,7 @@ for app in "${QUARANTINE_APPS[@]}"; do
   if [[ -d "$app" ]] && xattr -p com.apple.quarantine "$app" >/dev/null 2>&1; then
     if ! xattr -dr com.apple.quarantine "$app" 2>/dev/null; then
       if can_sudo; then
-        sudo xattr -dr com.apple.quarantine "$app" || echo "Warning: failed to clear quarantine on $app." >&2
+        sudo -n xattr -dr com.apple.quarantine "$app" < /dev/null || echo "Warning: failed to clear quarantine on $app." >&2
       else
         echo "Note: run 'sudo xattr -dr com.apple.quarantine \"$app\"' to clear Gatekeeper quarantine." >&2
       fi
@@ -118,20 +156,20 @@ if [[ -d "$(dirname "$PAM_SUDO_LOCAL")" ]]; then
     if can_sudo; then
       if [[ -f "$PAM_SUDO_LOCAL" ]]; then
         if [[ -s "$PAM_SUDO_LOCAL" && -n "$(tail -c 1 "$PAM_SUDO_LOCAL" 2>/dev/null || true)" ]]; then
-          printf '\n' | sudo tee -a "$PAM_SUDO_LOCAL" >/dev/null
+          printf '\n' | sudo -n tee -a "$PAM_SUDO_LOCAL" >/dev/null
         fi
-        printf 'auth       sufficient     pam_tid.so\n' | sudo tee -a "$PAM_SUDO_LOCAL" >/dev/null
+        printf 'auth       sufficient     pam_tid.so\n' | sudo -n tee -a "$PAM_SUDO_LOCAL" >/dev/null
       elif [[ -f "${PAM_SUDO_LOCAL}.template" ]]; then
-        sed 's/^#auth/auth/' "${PAM_SUDO_LOCAL}.template" | sudo tee "$PAM_SUDO_LOCAL" >/dev/null
+        sed 's/^#auth/auth/' "${PAM_SUDO_LOCAL}.template" | sudo -n tee "$PAM_SUDO_LOCAL" >/dev/null
         if ! grep -Eq '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_tid\.so' "$PAM_SUDO_LOCAL" 2>/dev/null; then
-          printf 'auth       sufficient     pam_tid.so\n' | sudo tee -a "$PAM_SUDO_LOCAL" >/dev/null
+          printf 'auth       sufficient     pam_tid.so\n' | sudo -n tee -a "$PAM_SUDO_LOCAL" >/dev/null
         fi
       else
         printf '# sudo_local: local config file which survives system update and is included for sudo\nauth       sufficient     pam_tid.so\n' \
-          | sudo tee "$PAM_SUDO_LOCAL" >/dev/null
+          | sudo -n tee "$PAM_SUDO_LOCAL" >/dev/null
       fi
     else
-      echo "Note: non-interactive stdin; run 'sudo tee -a $PAM_SUDO_LOCAL' with 'auth sufficient pam_tid.so' to enable Touch ID for sudo." >&2
+      echo "Note: sudo unavailable; run 'sudo tee -a $PAM_SUDO_LOCAL' with 'auth sufficient pam_tid.so' to enable Touch ID for sudo." >&2
     fi
   fi
 fi
@@ -141,9 +179,9 @@ if [[ -x "$SOCKETFILTERFW" ]]; then
   fw_state="$("$SOCKETFILTERFW" --getglobalstate 2>/dev/null || true)"
   if ! printf '%s\n' "$fw_state" | grep -qiE 'enabled|state = [12]'; then
     if can_sudo; then
-      sudo "$SOCKETFILTERFW" --setglobalstate on >/dev/null || echo "Warning: failed to enable Application Firewall." >&2
+      sudo -n "$SOCKETFILTERFW" --setglobalstate on < /dev/null >/dev/null || echo "Warning: failed to enable Application Firewall." >&2
     else
-      echo "Note: non-interactive stdin; run 'sudo $SOCKETFILTERFW --setglobalstate on' to enable Firewall." >&2
+      echo "Note: sudo unavailable; run 'sudo $SOCKETFILTERFW --setglobalstate on' to enable Firewall." >&2
     fi
   fi
 fi
@@ -152,7 +190,7 @@ fi
 # macOS SIP blocks CLI writes to TCC.db (tccutil only resets, never grants) and
 # requires a one-time GUI toggle for DriverKit system extensions (unless MDM-managed).
 PRIVACY_PANES=(
-  "Accessibility (Hammerspoon, Homerow)|x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+  "Accessibility (Hammerspoon)|x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
   "Input Monitoring (Karabiner-Elements, Hammerspoon)|x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
   "Login Items & Extensions / Driver Extensions (Karabiner VirtualHIDDevice)|x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
   "Screen Recording (optional)|x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
@@ -172,41 +210,16 @@ print_privacy_checklist() {
 }
 
 open_privacy_panes() {
-  local entry label url reply=""
-  local core_panes=(
-    "${PRIVACY_PANES[0]}"
-    "${PRIVACY_PANES[1]}"
-    "${PRIVACY_PANES[2]}"
-  )
-  if [[ -t 0 ]]; then
-    for entry in "${core_panes[@]}"; do
-      label="${entry%%|*}"
-      url="${entry#*|}"
-      echo "Opening System Settings: $label"
-      open "$url" || true
-      read -r -p "Press Enter to open next pane (or 'q' to skip remaining): " reply || true
-      if [[ "$reply" == "q" || "$reply" == "Q" ]]; then
-        break
-      fi
-    done
-  else
-    open "${core_panes[0]#*|}" || true
+  if command -v open >/dev/null 2>&1; then
+    open "${PRIVACY_PANES[0]#*|}" >/dev/null 2>&1 || true
   fi
 }
 
 mkdir -p "$STATE_DIR"
 PRIVACY_MARKER="$STATE_DIR/privacy-links-opened"
 
-if [[ $OPEN_PRIVACY -eq 1 ]]; then
+if [[ $OPEN_PRIVACY -eq 1 || ! -f "$PRIVACY_MARKER" ]]; then
   print_privacy_checklist
   open_privacy_panes
-  touch "$PRIVACY_MARKER"
-elif [[ -t 0 && ! -f "$PRIVACY_MARKER" ]]; then
-  print_privacy_checklist
-  reply=""
-  read -r -p "Open these System Settings Privacy & Security panes one-by-one now? [y/N] " reply || true
-  if [[ "$reply" == "y" || "$reply" == "Y" ]]; then
-    open_privacy_panes
-  fi
   touch "$PRIVACY_MARKER"
 fi

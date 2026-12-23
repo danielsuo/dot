@@ -10,10 +10,23 @@ case "$OS_NAME" in
     ;;
 esac
 
+export NONINTERACTIVE=1
+export DEBIAN_FRONTEND=noninteractive
+export GIT_TERMINAL_PROMPT=0
+
 CLEANUP_PATHS=()
 _DOT_STARTED_SSH_AGENT=0
+_DOT_SUDO_KEEPALIVE_PID=""
+stop_sudo_keepalive() {
+  if [[ -n "${_DOT_SUDO_KEEPALIVE_PID:-}" ]]; then
+    kill "$_DOT_SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    wait "$_DOT_SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    _DOT_SUDO_KEEPALIVE_PID=""
+  fi
+}
 cleanup() {
   local p
+  stop_sudo_keepalive
   if [[ ${#CLEANUP_PATHS[@]} -gt 0 ]]; then
     for p in "${CLEANUP_PATHS[@]}"; do
       [[ -n "$p" ]] && rm -rf "$p"
@@ -24,6 +37,38 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+start_sudo_keepalive() {
+  if [[ -n "$_DOT_SUDO_KEEPALIVE_PID" ]]; then
+    return 0
+  fi
+  (
+    sleep_pid=""
+    trap '[[ -n "$sleep_pid" ]] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
+    while true; do
+      sudo -n true >/dev/null 2>&1 || exit 0
+      sleep 60 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || exit 0
+      sleep_pid=""
+      kill -0 "$$" 2>/dev/null || exit 0
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  _DOT_SUDO_KEEPALIVE_PID=$!
+}
+
+# Acquire sudo once upfront (when available and interactive) and keep it alive for the run.
+if command -v sudo >/dev/null 2>&1; then
+  if sudo -n true >/dev/null 2>&1; then
+    start_sudo_keepalive
+  elif [[ -t 0 ]]; then
+    if sudo -v; then
+      start_sudo_keepalive
+    else
+      echo "Note: sudo unavailable; continuing with user-local installs where possible." >&2
+    fi
+  fi
+fi
 
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -59,11 +104,12 @@ resolve_brew() {
 }
 
 # Install Homebrew on macOS; on Linux, use an existing Linuxbrew installation if present.
+HOMEBREW_INSTALL_URL="${DOT_HOMEBREW_INSTALL_URL:-https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh}"
 BREW=""
 BREW_DIR=""
 if ! BREW="$(resolve_brew)"; then
   if [[ "$OS_NAME" == "Darwin" ]]; then
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL "$HOMEBREW_INSTALL_URL")" < /dev/null
     BREW="$(resolve_brew)"
   fi
 fi
@@ -88,11 +134,11 @@ if [[ -d "$DOT_DIR/.git" ]]; then
 
   fetch_ok=0
   if GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes" \
-    git -C "$DOT_DIR" fetch --quiet origin; then
+    git -C "$DOT_DIR" fetch --quiet origin < /dev/null; then
     fetch_ok=1
   elif [[ "$origin_url" == git@github.com:* ]]; then
     if GIT_TERMINAL_PROMPT=0 git -C "$DOT_DIR" -c url."https://github.com/".insteadOf="git@github.com:" \
-      fetch --quiet origin; then
+      fetch --quiet origin < /dev/null; then
       fetch_ok=1
     fi
   fi
@@ -101,7 +147,7 @@ if [[ -d "$DOT_DIR/.git" ]]; then
     if git -C "$DOT_DIR" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
       upstream_head="$(git -C "$DOT_DIR" rev-parse "refs/remotes/origin/$branch")"
       if [[ "$PRE_SYNC_HEAD" != "$upstream_head" ]]; then
-        if ! git -C "$DOT_DIR" rebase --autostash "refs/remotes/origin/$branch"; then
+        if ! git -C "$DOT_DIR" rebase --autostash "refs/remotes/origin/$branch" < /dev/null; then
           git -C "$DOT_DIR" rebase --abort >/dev/null 2>&1 || true
           echo "Error: failed to rebase $DOT_DIR onto origin/$branch. Resolve conflicts and re-run." >&2
           exit 1
@@ -116,8 +162,8 @@ elif [[ -e "$DOT_DIR" ]]; then
   exit 1
 else
   if ! GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes" \
-    git clone "$DOT_REPO_SSH" "$DOT_DIR"; then
-    git clone "$DOT_REPO_HTTPS" "$DOT_DIR"
+    git clone "$DOT_REPO_SSH" "$DOT_DIR" < /dev/null; then
+    GIT_TERMINAL_PROMPT=0 git clone "$DOT_REPO_HTTPS" "$DOT_DIR" < /dev/null
   fi
 fi
 
@@ -135,6 +181,7 @@ fi
 if [[ "${DOT_INIT_REEXEC:-0}" != "1" && -f "$DOT_DIR/.init" ]]; then
   if [[ "$PRE_SYNC_HEAD" != "$POST_SYNC_HEAD" || $is_canonical_init -eq 0 ]]; then
     echo "Re-executing updated $DOT_DIR/.init..."
+    stop_sudo_keepalive
     exec env DOT_INIT_REEXEC=1 bash "$DOT_DIR/.init" ${1+"$@"}
   fi
 fi
@@ -142,7 +189,8 @@ fi
 # Refresh Homebrew metadata and install/upgrade formulae (OS/arch-aware, idempotent).
 # On Linux, skip brew install/upgrade on custom non-/home/linuxbrew prefixes to avoid slow source builds.
 if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" == "/home/linuxbrew/.linuxbrew" ]]; then
-  "$BREW" update || echo "Warning: brew update failed; continuing with local metadata." >&2
+  "$BREW" update < /dev/null || echo "Warning: brew update failed; continuing with local metadata." >&2
+  export HOMEBREW_NO_AUTO_UPDATE=1
 
   if [[ "$OS_NAME" == "Darwin" ]]; then
     FORMULAE=(
@@ -200,7 +248,7 @@ if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" ==
     fi
   done
   if [[ ${#MISSING_FORMULAE[@]} -gt 0 ]]; then
-    "$BREW" install "${MISSING_FORMULAE[@]}"
+    "$BREW" install --force "${MISSING_FORMULAE[@]}" < /dev/null
   fi
 
   OUTDATED_FORMULAE="$("$BREW" outdated --formula --quiet 2>/dev/null || true)"
@@ -214,16 +262,17 @@ if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" ==
     done
   fi
   if [[ ${#UPGRADE_FORMULAE[@]} -gt 0 ]]; then
-    "$BREW" upgrade "${UPGRADE_FORMULAE[@]}"
+    "$BREW" upgrade --force "${UPGRADE_FORMULAE[@]}" < /dev/null
   fi
 fi
 
 # Install uv on Linux if not already present (official prebuilt binary into ~/.local/bin).
 if [[ "$OS_NAME" == "Linux" ]] && ! command -v uv >/dev/null 2>&1; then
+  UV_INSTALL_URL="${DOT_UV_INSTALL_URL:-https://astral.sh/uv/install.sh}"
   UV_TMP="$(mktemp -d)"
   CLEANUP_PATHS+=("$UV_TMP")
-  if curl -LsSf https://astral.sh/uv/install.sh -o "$UV_TMP/uv-install.sh"; then
-    env UV_UNMANAGED_INSTALL="$HOME/.local/bin" sh "$UV_TMP/uv-install.sh" \
+  if curl -LsSf "$UV_INSTALL_URL" -o "$UV_TMP/uv-install.sh"; then
+    env UV_UNMANAGED_INSTALL="$HOME/.local/bin" sh "$UV_TMP/uv-install.sh" < /dev/null \
       || echo "Warning: uv installer failed; continuing." >&2
   else
     echo "Warning: failed to download uv installer; continuing." >&2
@@ -234,9 +283,10 @@ fi
 if [[ "$OS_NAME" == "Linux" && "$(uname -m)" == "x86_64" ]] && ! command -v nvim >/dev/null 2>&1; then
   NVIM_DIR="$XDG_DATA_HOME/nvim-linux-x86_64"
   if [[ ! -x "$NVIM_DIR/bin/nvim" ]]; then
+    NVIM_TARBALL_URL="${DOT_NVIM_TARBALL_URL:-https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz}"
     NVIM_TMP="$(mktemp -d)"
     CLEANUP_PATHS+=("$NVIM_TMP")
-    if curl -fsSL https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz -o "$NVIM_TMP/nvim.tar.gz"; then
+    if curl -fsSL "$NVIM_TARBALL_URL" -o "$NVIM_TMP/nvim.tar.gz"; then
       tar -xzf "$NVIM_TMP/nvim.tar.gz" -C "$XDG_DATA_HOME" \
         || echo "Warning: failed to extract neovim tarball; continuing." >&2
     else
@@ -317,8 +367,11 @@ if [[ "$OS_NAME" == "Linux" ]] && command -v apt-get >/dev/null 2>&1; then
     LINUX_APT_PKGS+=(python3-websockets)
   fi
   if [[ ${#LINUX_APT_PKGS[@]} -gt 0 ]]; then
-    if sudo -n true 2>/dev/null; then
-      (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq --no-install-recommends "${LINUX_APT_PKGS[@]}") \
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+      (sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update -qq < /dev/null \
+        && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+          -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+          --no-install-recommends "${LINUX_APT_PKGS[@]}" < /dev/null) \
         || echo "Warning: apt-get install (${LINUX_APT_PKGS[*]}) failed; continuing." >&2
     else
       echo "Note: skipping apt-get install (${LINUX_APT_PKGS[*]}) without passwordless sudo." >&2
@@ -328,8 +381,8 @@ fi
 
 # Install and upgrade default Python via uv idempotently (links python/python3 into ~/.local/bin).
 if command -v uv >/dev/null 2>&1; then
-  uv python install --default || echo "Warning: uv python install failed; continuing." >&2
-  uv python upgrade || echo "Warning: uv python upgrade failed; continuing with installed Python." >&2
+  uv python install --default < /dev/null || echo "Warning: uv python install failed; continuing." >&2
+  uv python upgrade < /dev/null || echo "Warning: uv python upgrade failed; continuing with installed Python." >&2
 else
   echo "Warning: uv not found on PATH; skipping uv Python installation." >&2
 fi
@@ -344,7 +397,7 @@ if [[ ! -x "$RUSTUP_BIN" ]]; then
     RUSTUP_TMP="$(mktemp -d)"
     CLEANUP_PATHS+=("$RUSTUP_TMP")
     if curl --proto '=https' --tlsv1.2 -sSf "$RUSTUP_INIT_URL" -o "$RUSTUP_TMP/rustup-init.sh"; then
-      sh "$RUSTUP_TMP/rustup-init.sh" -y --no-modify-path --default-toolchain stable \
+      sh "$RUSTUP_TMP/rustup-init.sh" -y --no-modify-path --default-toolchain stable < /dev/null \
         || echo "Warning: rustup installer failed; continuing." >&2
     else
       echo "Warning: failed to download rustup installer from $RUSTUP_INIT_URL; continuing." >&2
@@ -353,23 +406,23 @@ if [[ ! -x "$RUSTUP_BIN" ]]; then
 fi
 if [[ -x "$RUSTUP_BIN" ]]; then
   if ! "$RUSTUP_BIN" toolchain list 2>/dev/null | grep '^stable' >/dev/null; then
-    "$RUSTUP_BIN" toolchain install stable || echo "Warning: rustup toolchain install stable failed; continuing." >&2
+    "$RUSTUP_BIN" toolchain install stable < /dev/null || echo "Warning: rustup toolchain install stable failed; continuing." >&2
   fi
   if ! "$RUSTUP_BIN" show active-toolchain >/dev/null 2>&1; then
-    "$RUSTUP_BIN" default stable || echo "Warning: rustup default stable failed; continuing." >&2
+    "$RUSTUP_BIN" default stable < /dev/null || echo "Warning: rustup default stable failed; continuing." >&2
   fi
-  "$RUSTUP_BIN" update stable || echo "Warning: rustup update failed; continuing with local toolchain." >&2
-  "$RUSTUP_BIN" component add clippy rustfmt || echo "Warning: rustup component add clippy rustfmt failed; continuing." >&2
+  "$RUSTUP_BIN" update stable < /dev/null || echo "Warning: rustup update failed; continuing with local toolchain." >&2
+  "$RUSTUP_BIN" component add clippy rustfmt < /dev/null || echo "Warning: rustup component add clippy rustfmt failed; continuing." >&2
 fi
 
 # Install global TypeScript compiler and OpenAI Codex CLI via npm on Linux when missing.
 if [[ "$OS_NAME" == "Linux" ]] && command -v npm >/dev/null 2>&1; then
   if ! command -v tsc >/dev/null 2>&1; then
-    npm install -g --prefix "$HOME/.local" --no-audit --no-fund typescript \
+    npm install -g --prefix "$HOME/.local" --no-audit --no-fund typescript < /dev/null \
       || echo "Warning: npm install typescript failed; continuing." >&2
   fi
   if ! command -v codex >/dev/null 2>&1; then
-    npm install -g --prefix "$HOME/.local" --no-audit --no-fund @openai/codex \
+    npm install -g --prefix "$HOME/.local" --no-audit --no-fund @openai/codex < /dev/null \
       || echo "Warning: npm install @openai/codex failed; continuing." >&2
   fi
   hash -r 2>/dev/null || true
@@ -382,7 +435,7 @@ if [[ "$OS_NAME" == "Linux" ]]; then
     CLAUDE_TMP="$(mktemp -d)"
     CLEANUP_PATHS+=("$CLAUDE_TMP")
     if curl -fsSL "$CLAUDE_INSTALL_URL" -o "$CLAUDE_TMP/claude-install.sh"; then
-      bash "$CLAUDE_TMP/claude-install.sh" \
+      bash "$CLAUDE_TMP/claude-install.sh" < /dev/null \
         || echo "Warning: Claude Code installer failed; continuing." >&2
     else
       echo "Warning: failed to download Claude Code installer; continuing." >&2
@@ -394,7 +447,7 @@ if [[ "$OS_NAME" == "Linux" ]]; then
     AGY_TMP="$(mktemp -d)"
     CLEANUP_PATHS+=("$AGY_TMP")
     if curl -fsSL "$AGY_INSTALL_URL" -o "$AGY_TMP/agy-install.sh"; then
-      bash "$AGY_TMP/agy-install.sh" -d "$HOME/.local/bin" \
+      bash "$AGY_TMP/agy-install.sh" -d "$HOME/.local/bin" < /dev/null \
         || echo "Warning: Antigravity CLI installer failed; continuing." >&2
     else
       echo "Warning: failed to download Antigravity CLI installer; continuing." >&2
@@ -437,7 +490,6 @@ if [[ "$OS_NAME" == "Darwin" && -n "$BREW" && -x "$BREW" ]]; then
     codex
     google-chrome
     hammerspoon
-    homerow
     karabiner-elements
     miniforge
     rex-app
@@ -449,7 +501,7 @@ if [[ "$OS_NAME" == "Darwin" && -n "$BREW" && -x "$BREW" ]]; then
   for cask in "${CASKS[@]}"; do
     cask_name="${cask##*/}"
     if ! printf '%s\n' "$INSTALLED_CASKS" | grep -qxF -- "$cask_name"; then
-      "$BREW" install --cask "$cask" || echo "Warning: failed to install cask '$cask' (may already exist in /Applications)." >&2
+      "$BREW" install --cask --force "$cask" < /dev/null || echo "Warning: failed to install cask '$cask'." >&2
     fi
   done
 
@@ -458,7 +510,7 @@ if [[ "$OS_NAME" == "Darwin" && -n "$BREW" && -x "$BREW" ]]; then
     for cask in "${CASKS[@]}"; do
       cask_name="${cask##*/}"
       if printf '%s\n' "$OUTDATED_CASKS" | grep -qxF -- "$cask_name"; then
-        "$BREW" upgrade --cask "$cask" || echo "Warning: failed to upgrade cask '$cask'." >&2
+        "$BREW" upgrade --cask --force "$cask" < /dev/null || echo "Warning: failed to upgrade cask '$cask'." >&2
       fi
     done
   fi
@@ -473,32 +525,34 @@ if [[ -z "$(git config --global user.name || true)" ]]; then
 fi
 git config --global pull.rebase true
 
+NEEDS_SSH_KEY_UPLOAD=0
 mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
 if [[ ! -f "$HOME/.ssh/id_ed25519" ]]; then
-  ssh-keygen -q -C "danielsuo@gmail.com" -t ed25519 -N '' -f "$HOME/.ssh/id_ed25519"
+  ssh-keygen -q -C "danielsuo@gmail.com" -t ed25519 -N '' -f "$HOME/.ssh/id_ed25519" < /dev/null
+  NEEDS_SSH_KEY_UPLOAD=1
 fi
 if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
   eval "$(ssh-agent -s)" >/dev/null
   _DOT_STARTED_SSH_AGENT=1
 fi
-ssh-add --apple-use-keychain "$HOME/.ssh/id_ed25519" 2>/dev/null || ssh-add "$HOME/.ssh/id_ed25519" 2>/dev/null || true
+_dot_ssh_fp="$(ssh-keygen -lf "$HOME/.ssh/id_ed25519" 2>/dev/null | awk '{print $2}' || true)"
+if [[ -z "$_dot_ssh_fp" ]] || ! ssh-add -l 2>/dev/null | grep -qF -- "$_dot_ssh_fp"; then
+  ssh-add --apple-use-keychain "$HOME/.ssh/id_ed25519" < /dev/null 2>/dev/null \
+    || SSH_ASKPASS_REQUIRE=force SSH_ASKPASS=/usr/bin/false DISPLAY="" ssh-add "$HOME/.ssh/id_ed25519" < /dev/null 2>/dev/null \
+    || true
+fi
 
+NEEDS_GH_AUTH=0
 if command -v gh >/dev/null 2>&1; then
   if ! gh auth status -h github.com >/dev/null 2>&1; then
-    if [[ -t 0 ]]; then
-      gh auth login -h github.com -p ssh -w || echo "Warning: 'gh auth login' did not complete; continuing." >&2
-    else
-      echo "Note: non-interactive stdin; skipping 'gh auth login'." >&2
-    fi
+    NEEDS_GH_AUTH=1
   fi
 
   if [[ "$(git -C "$DOT_DIR" remote get-url origin 2>/dev/null || true)" == "$DOT_REPO_HTTPS" ]] \
     && gh auth status -h github.com >/dev/null 2>&1; then
     git -C "$DOT_DIR" remote set-url origin "$DOT_REPO_SSH"
   fi
-else
-  echo "Note: 'gh' not found on PATH; skipping GitHub CLI auth." >&2
 fi
 
 # Pure Bash 3.2 path normalizer (handles nonexistent target components on deleted dotfiles).
@@ -739,14 +793,17 @@ if [[ -n "$BREW_DIR" && -x "$BREW_DIR/bin/stow" ]]; then
 elif command -v stow >/dev/null 2>&1; then
   STOW_BIN="$(command -v stow)"
 elif [[ "$OS_NAME" == "Linux" ]]; then
-  if sudo -n true 2>/dev/null; then
-    (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq stow) || true
+  if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    (sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update -qq < /dev/null \
+      && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+        -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+        stow < /dev/null) || true
   fi
   if ! command -v stow >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1 && command -v perl >/dev/null 2>&1; then
     STOW_TMP="$(mktemp -d)"
     CLEANUP_PATHS+=("$STOW_TMP")
     mkdir -p "$STOW_TMP/dl" "$STOW_TMP/pkg" "$HOME/.local/bin" "$HOME/.local/share/perl5"
-    if (cd "$STOW_TMP/dl" && apt-get download stow >/dev/null 2>&1); then
+    if (cd "$STOW_TMP/dl" && apt-get download stow < /dev/null >/dev/null 2>&1); then
       dpkg-deb -x "$STOW_TMP"/dl/stow_*.deb "$STOW_TMP/pkg"
       if [[ -f "$STOW_TMP/pkg/usr/bin/stow" && -f "$STOW_TMP/pkg/usr/share/perl5/Stow.pm" ]]; then
         cp -R "$STOW_TMP/pkg/usr/share/perl5/." "$HOME/.local/share/perl5/"
@@ -765,29 +822,34 @@ if [[ -z "$STOW_BIN" ]]; then
   echo "Error: GNU Stow not found. Install stow and re-run .init." >&2
   exit 1
 fi
-"$STOW_BIN" -d "$DOT_DIR" -t "$HOME" -R .
+"$STOW_BIN" -d "$DOT_DIR" -t "$HOME" -R . < /dev/null
 
 # Install FiraCode Nerd Font idempotently (macOS GUI terminals).
 if [[ "$OS_NAME" == "Darwin" ]] && ! find "$HOME/Library/Fonts" -maxdepth 2 -iname '*FiraCode*' 2>/dev/null | grep . >/dev/null; then
+  NERD_FONTS_REPO="${DOT_NERD_FONTS_REPO:-https://github.com/ryanoasis/nerd-fonts.git}"
   NERD_FONTS_TMP="$(mktemp -d)"
   CLEANUP_PATHS+=("$NERD_FONTS_TMP")
-  git clone --filter=blob:none --sparse https://github.com/ryanoasis/nerd-fonts.git "$NERD_FONTS_TMP/nerd-fonts"
-  (
-    cd "$NERD_FONTS_TMP/nerd-fonts"
-    git sparse-checkout set patched-fonts/FiraCode
-    ./install.sh FiraCode
-  ) || echo "Warning: FiraCode Nerd Font installation failed; continuing." >&2
+  if GIT_TERMINAL_PROMPT=0 git clone --filter=blob:none --sparse "$NERD_FONTS_REPO" "$NERD_FONTS_TMP/nerd-fonts" < /dev/null; then
+    (
+      cd "$NERD_FONTS_TMP/nerd-fonts"
+      git sparse-checkout set patched-fonts/FiraCode < /dev/null
+      ./install.sh FiraCode < /dev/null
+    ) || echo "Warning: FiraCode Nerd Font installation failed; continuing." >&2
+  else
+    echo "Warning: failed to clone nerd-fonts; continuing." >&2
+  fi
 fi
 
 # Install or update FZF shell integration idempotently.
+FZF_REPO="${DOT_FZF_REPO:-https://github.com/junegunn/fzf.git}"
 FZF_DIR="$XDG_CONFIG_HOME/fzf"
 if [[ -d "$FZF_DIR/.git" ]]; then
-  git -C "$FZF_DIR" pull --ff-only || echo "Warning: unable to update fzf in $FZF_DIR." >&2
+  GIT_TERMINAL_PROMPT=0 git -C "$FZF_DIR" pull --ff-only < /dev/null || echo "Warning: unable to update fzf in $FZF_DIR." >&2
 else
   if [[ -e "$FZF_DIR" || -L "$FZF_DIR" ]]; then
     backup_path "$FZF_DIR"
   fi
-  git clone --depth 1 https://github.com/junegunn/fzf.git "$FZF_DIR"
+  GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$FZF_REPO" "$FZF_DIR" < /dev/null
 fi
 if [[ -x "$FZF_DIR/install" ]]; then
   "$FZF_DIR/install" --xdg --no-bash --no-fish --key-bindings --completion --no-update-rc < /dev/null \
@@ -795,6 +857,7 @@ if [[ -x "$FZF_DIR/install" ]]; then
 fi
 
 # Install and update tmux plugins via tpm idempotently.
+TPM_REPO="${DOT_TPM_REPO:-https://github.com/tmux-plugins/tpm.git}"
 TPM_DIR=""
 for candidate in ${BREW_DIR:+"$BREW_DIR/opt/tpm/share/tpm"} "$XDG_CONFIG_HOME/tmux/plugins/tpm"; do
   if [[ -n "$candidate" && -x "$candidate/bin/install_plugins" ]]; then
@@ -807,42 +870,65 @@ if [[ -z "$TPM_DIR" ]]; then
   if [[ -e "$TPM_CLONE_DIR" || -L "$TPM_CLONE_DIR" ]]; then
     backup_path "$TPM_CLONE_DIR"
   fi
-  if git clone --depth 1 https://github.com/tmux-plugins/tpm.git "$TPM_CLONE_DIR"; then
+  if GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$TPM_REPO" "$TPM_CLONE_DIR" < /dev/null; then
     TPM_DIR="$TPM_CLONE_DIR"
   else
     echo "Warning: unable to clone tpm into $TPM_CLONE_DIR." >&2
   fi
 elif [[ -d "$XDG_CONFIG_HOME/tmux/plugins/tpm/.git" ]]; then
-  git -C "$XDG_CONFIG_HOME/tmux/plugins/tpm" pull --ff-only || echo "Warning: unable to update tpm." >&2
+  GIT_TERMINAL_PROMPT=0 git -C "$XDG_CONFIG_HOME/tmux/plugins/tpm" pull --ff-only < /dev/null || echo "Warning: unable to update tpm." >&2
 fi
 if [[ -n "$TPM_DIR" ]]; then
-  TMUX_PLUGIN_MANAGER_PATH="$XDG_CONFIG_HOME/tmux/plugins" \
-    "$TPM_DIR/bin/install_plugins" || echo "Warning: tpm install_plugins failed." >&2
+  GIT_TERMINAL_PROMPT=0 TMUX_PLUGIN_MANAGER_PATH="$XDG_CONFIG_HOME/tmux/plugins" \
+    "$TPM_DIR/bin/install_plugins" < /dev/null || echo "Warning: tpm install_plugins failed." >&2
   if [[ -x "$TPM_DIR/bin/update_plugins" ]]; then
-    TMUX_PLUGIN_MANAGER_PATH="$XDG_CONFIG_HOME/tmux/plugins" \
-      "$TPM_DIR/bin/update_plugins" all || echo "Warning: tpm update_plugins failed." >&2
+    GIT_TERMINAL_PROMPT=0 TMUX_PLUGIN_MANAGER_PATH="$XDG_CONFIG_HOME/tmux/plugins" \
+      "$TPM_DIR/bin/update_plugins" all < /dev/null || echo "Warning: tpm update_plugins failed." >&2
   fi
 fi
 
-# Set up zsh fallback only if user login shell is bash (macOS defaults to /bin/zsh).
+# Switch login shell to zsh with cached sudo when possible; otherwise keep bash_profile fallback.
+ETC_SHELLS="${DOT_ETC_SHELLS:-/etc/shells}"
 ZSH_BIN=""
 if [[ -n "$BREW_DIR" && -x "$BREW_DIR/bin/zsh" ]]; then
   ZSH_BIN="$BREW_DIR/bin/zsh"
 elif command -v zsh >/dev/null 2>&1; then
   ZSH_BIN="$(command -v zsh)"
 fi
-if [[ -n "$ZSH_BIN" && -x "$ZSH_BIN" && "${SHELL:-}" == */bash ]]; then
-  if [[ ! -f "$HOME/.bash_profile" ]] || ! grep -qF -- "$ZSH_BIN" "$HOME/.bash_profile"; then
-    {
-      printf 'if [[ $- == *i* ]]; then\n'
-      printf '  export SHELL="%s"\n' "$ZSH_BIN"
-      printf '  exec "%s" -l\n' "$ZSH_BIN"
-      printf 'fi\n'
-    } >> "$HOME/.bash_profile"
+if [[ -n "$ZSH_BIN" && -x "$ZSH_BIN" ]]; then
+  TARGET_USER="${USER:-$(id -un)}"
+  if [[ "${SHELL:-}" != "$ZSH_BIN" ]] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null && command -v chsh >/dev/null 2>&1; then
+    if [[ -f "$ETC_SHELLS" ]] && ! grep -qxF -- "$ZSH_BIN" "$ETC_SHELLS" 2>/dev/null; then
+      printf '%s\n' "$ZSH_BIN" | sudo -n tee -a "$ETC_SHELLS" >/dev/null 2>&1 || true
+    fi
+    if sudo -n chsh -s "$ZSH_BIN" "$TARGET_USER" < /dev/null >/dev/null 2>&1; then
+      export SHELL="$ZSH_BIN"
+    fi
+  fi
+  if [[ "${SHELL:-}" == */bash ]]; then
+    if [[ ! -f "$HOME/.bash_profile" ]] || ! grep -qF -- "$ZSH_BIN" "$HOME/.bash_profile"; then
+      {
+        printf 'if [[ $- == *i* ]]; then\n'
+        printf '  export SHELL="%s"\n' "$ZSH_BIN"
+        printf '  exec "%s" -l\n' "$ZSH_BIN"
+        printf 'fi\n'
+      } >> "$HOME/.bash_profile"
+    fi
   fi
 fi
 
 # Apply macOS settings and CLI-automatable security defaults idempotently.
 if [[ "$OS_NAME" == "Darwin" && -f "$DOT_DIR/.macos" ]]; then
-  bash "$DOT_DIR/.macos"
+  bash "$DOT_DIR/.macos" < /dev/null
+fi
+
+if [[ "$NEEDS_GH_AUTH" -eq 1 || "$NEEDS_SSH_KEY_UPLOAD" -eq 1 ]]; then
+  echo ""
+  echo "Post-install manual steps (skipped to keep bootstrap unsupervised):"
+  if [[ "$NEEDS_SSH_KEY_UPLOAD" -eq 1 && -f "$HOME/.ssh/id_ed25519.pub" ]]; then
+    echo "  - New SSH key generated at $HOME/.ssh/id_ed25519.pub (add to GitHub if needed)."
+  fi
+  if [[ "$NEEDS_GH_AUTH" -eq 1 ]]; then
+    echo "  - Authenticate GitHub CLI: gh auth login -h github.com -p ssh -w"
+  fi
 fi
