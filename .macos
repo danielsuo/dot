@@ -215,16 +215,35 @@ for app in "${QUARANTINE_APPS[@]}"; do
   clear_app_quarantine "$app"
 done
 
-# Reload running Hammerspoon so MJConfigFile and updated init.lua take effect immediately.
-if command -v pgrep >/dev/null 2>&1 && pgrep -xq Hammerspoon >/dev/null 2>&1; then
-  hs_cli=""
-  for hs_candidate in "$APPS_DIR/Hammerspoon.app/Contents/Frameworks/hs/hs" "$HOME/Applications/Hammerspoon.app/Contents/Frameworks/hs/hs"; do
-    if [[ -x "$hs_candidate" ]]; then
-      hs_cli="$hs_candidate"
-      break
+# Reload/restart Hammerspoon so MJConfigFile and updated init.lua take effect
+# immediately (MJConfigFile is only read at launch, never on hs.reload()), and
+# launch Hammerspoon / Karabiner-Elements if installed and not running.
+find_installed_app() {
+  local app_name="$1"
+  local candidate
+  for candidate in "$APPS_DIR/$app_name" "$HOME/Applications/$app_name"; do
+    if [[ -d "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
     fi
   done
-  if [[ $hammerspoon_cfg_changed -eq 0 && -n "$hs_cli" ]] && "$hs_cli" -c "hs.reload()" >/dev/null 2>&1; then
+  return 1
+}
+
+hammerspoon_cfg_dir="$HOME/.config/hammerspoon"
+hammerspoon_app="$(find_installed_app "Hammerspoon.app" || true)"
+if command -v pgrep >/dev/null 2>&1 && pgrep -xq Hammerspoon >/dev/null 2>&1; then
+  hs_cli=""
+  if [[ -n "$hammerspoon_app" && -x "$hammerspoon_app/Contents/Frameworks/hs/hs" ]]; then
+    hs_cli="$hammerspoon_app/Contents/Frameworks/hs/hs"
+  fi
+  hs_active_cfg_dir=""
+  if [[ $hammerspoon_cfg_changed -eq 0 && -n "$hs_cli" ]]; then
+    hs_active_cfg_dir="$("$hs_cli" -c 'print(hs.configdir)' </dev/null 2>/dev/null | tr -d '\r' || true)"
+    hs_active_cfg_dir="${hs_active_cfg_dir%/}"
+  fi
+  if [[ $hammerspoon_cfg_changed -eq 0 && -n "$hs_cli" && "$hs_active_cfg_dir" == "$hammerspoon_cfg_dir" ]] \
+    && "$hs_cli" -c "hs.reload()" </dev/null >/dev/null 2>&1; then
     :
   else
     osascript -e 'tell application "Hammerspoon" to quit' >/dev/null 2>&1 || true
@@ -232,9 +251,29 @@ if command -v pgrep >/dev/null 2>&1 && pgrep -xq Hammerspoon >/dev/null 2>&1; th
       pgrep -xq Hammerspoon >/dev/null 2>&1 || break
       sleep 0.5
     done
-    if command -v open >/dev/null 2>&1; then
-      open -ga Hammerspoon >/dev/null 2>&1 || true
+    if pgrep -xq Hammerspoon >/dev/null 2>&1 && command -v pkill >/dev/null 2>&1; then
+      pkill -x Hammerspoon >/dev/null 2>&1 || true
+      for _ in 1 2 3 4 5 6; do
+        pgrep -xq Hammerspoon >/dev/null 2>&1 || break
+        sleep 0.5
+      done
     fi
+    if pgrep -xq Hammerspoon >/dev/null 2>&1; then
+      echo "Warning: Hammerspoon did not exit; quit and relaunch it manually to reload $hammerspoon_cfg." >&2
+    elif command -v open >/dev/null 2>&1; then
+      open -ga "${hammerspoon_app:-Hammerspoon}" >/dev/null 2>&1 || true
+    fi
+  fi
+elif [[ -n "$hammerspoon_app" ]] && command -v open >/dev/null 2>&1; then
+  open -ga "$hammerspoon_app" >/dev/null 2>&1 || true
+fi
+
+karabiner_app="$(find_installed_app "Karabiner-Elements.app" || true)"
+if [[ -n "$karabiner_app" ]] && command -v pgrep >/dev/null 2>&1 && command -v open >/dev/null 2>&1; then
+  # Use -f because pgrep -x truncates process names past 16 chars on macOS/BSD,
+  # and Karabiner runs via its Console User Server even with the Settings GUI closed.
+  if ! pgrep -f '/([K]arabiner-Console-User-Server|[k]arabiner_console_user_server|[K]arabiner-Elements)([[:space:]]|$)' >/dev/null 2>&1; then
+    open -ga "$karabiner_app" >/dev/null 2>&1 || true
   fi
 fi
 
@@ -281,7 +320,7 @@ PRIVACY_PANES=(
   "Accessibility (Hammerspoon)|x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
   "Input Monitoring (Karabiner-Elements, Hammerspoon)|x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
   "App Management (Homebrew cask updates & quarantine clearing)|x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"
-  "Login Items & Extensions / Driver Extensions (Karabiner VirtualHIDDevice)|x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+  "Login Items & Extensions / Driver Extensions (Karabiner VirtualHIDDevice, Karabiner-Elements Privileged Daemons v3)|x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
   "Screen Recording (optional)|x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
   "Full Disk Access (optional)|x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
 )
@@ -296,6 +335,14 @@ print_privacy_checklist() {
     echo "  - $label"
     echo "    open \"$url\""
   done
+  echo "  - macOS 27.3+: if Hammerspoon window moves fail, manually click '+' in"
+  echo "    System Settings -> Privacy & Security -> System & App Protection Override"
+  echo "    and select 'Override System Protections' (not 'Choose Apps')."
+  echo "  - Stale Accessibility TCC (toggle ON, window moves still fail): quit Hammerspoon, run:"
+  echo "    tccutil reset Accessibility org.hammerspoon.Hammerspoon"
+  echo "    then re-enable Accessibility and relaunch Hammerspoon."
+  echo "  - Karabiner-Elements 17+: enable 'Karabiner-Elements Privileged Daemons v3'"
+  echo "    under Background App Activity / Login Items & Extensions."
 }
 
 open_privacy_panes() {

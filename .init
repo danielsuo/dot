@@ -67,6 +67,12 @@ if command -v sudo >/dev/null 2>&1; then
     else
       echo "Note: sudo unavailable; continuing with user-local installs where possible." >&2
     fi
+  elif [[ -z "${CI:-}" && ( -t 1 || -t 2 ) && -r /dev/tty && -w /dev/tty ]] && (: </dev/tty >/dev/tty) 2>/dev/null; then
+    if sudo -v </dev/tty; then
+      start_sudo_keepalive
+    else
+      echo "Note: sudo unavailable; continuing with user-local installs where possible." >&2
+    fi
   fi
 fi
 
@@ -77,12 +83,14 @@ export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 
 # Pre-create base XDG/local directories so GNU Stow links individual configs
-# rather than folding ~/.config, ~/.local, karabiner, or tmux plugin state into ~/dot.
+# rather than folding ~/.config, ~/.local, or tmux plugin state into ~/dot.
+# Do NOT pre-create ~/.config/karabiner: Karabiner-Elements requires it to be a
+# directory symlink rather than a real directory holding a symlinked karabiner.json.
 mkdir -p \
+  "$HOME/.config" \
   "$XDG_CONFIG_HOME" \
   "$XDG_DATA_HOME" \
   "$XDG_CACHE_HOME" \
-  "$XDG_CONFIG_HOME/karabiner" \
   "$XDG_CONFIG_HOME/tmux/plugins" \
   "$HOME/.local/bin"
 
@@ -249,7 +257,17 @@ if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" ==
     fi
   done
   if [[ ${#MISSING_FORMULAE[@]} -gt 0 ]]; then
-    "$BREW" install --force "${MISSING_FORMULAE[@]}" < /dev/null
+    if ! "$BREW" install --force "${MISSING_FORMULAE[@]}" < /dev/null; then
+      echo "Warning: batch brew install failed; retrying missing formulae individually." >&2
+      INSTALLED_FORMULAE="$("$BREW" list --formula -1 2>/dev/null || true)"
+      for pkg in "${MISSING_FORMULAE[@]}"; do
+        pkg_name="${pkg##*/}"
+        if ! printf '%s\n' "$INSTALLED_FORMULAE" | grep -qxF -- "$pkg_name"; then
+          "$BREW" install --force "$pkg" < /dev/null \
+            || echo "Warning: failed to install formula '$pkg'; continuing." >&2
+        fi
+      done
+    fi
   fi
 
   OUTDATED_FORMULAE="$("$BREW" outdated --formula --quiet 2>/dev/null || true)"
@@ -263,7 +281,8 @@ if [[ -n "$BREW" && -x "$BREW" ]] && [[ "$OS_NAME" == "Darwin" || "$BREW_DIR" ==
     done
   fi
   if [[ ${#UPGRADE_FORMULAE[@]} -gt 0 ]]; then
-    "$BREW" upgrade --force "${UPGRADE_FORMULAE[@]}" < /dev/null
+    "$BREW" upgrade --force "${UPGRADE_FORMULAE[@]}" < /dev/null \
+      || echo "Warning: brew upgrade failed for one or more formulae (${UPGRADE_FORMULAE[*]}); continuing." >&2
   fi
 fi
 
@@ -795,12 +814,58 @@ backup_stow_conflicts() {
   done < <(git -C "$DOT_DIR" ls-files --stage -z)
 }
 
-prune_stale_dot_symlinks
-backup_stow_conflicts
-if is_dot_symlink "$XDG_CONFIG_HOME/karabiner"; then
-  rm -f "$XDG_CONFIG_HOME/karabiner"
+# Migrate an existing real ~/.config/karabiner directory so GNU Stow can fold it
+# into a directory symlink (Karabiner-Elements misses updates and severs file
+# symlinks when karabiner.json itself is symlinked).
+migrate_karabiner_dir() {
+  local dir="$1"
+  [[ -d "$dir" && ! -L "$dir" && -d "$DOT_DIR/.config/karabiner" ]] || return 0
+
+  local entry
+  while IFS= read -r -d '' entry; do
+    if is_dot_symlink "$entry"; then
+      rm -f "$entry"
+    fi
+  done < <(find "$dir" -type l -print0 2>/dev/null)
+
+  local backups_src="$dir/automatic_backups"
+  local backups_dst="$DOT_DIR/.config/karabiner/automatic_backups"
+  if [[ -d "$backups_src" && ! -L "$backups_src" ]]; then
+    local item name dest
+    while IFS= read -r -d '' item; do
+      name="$(basename "$item")"
+      dest="$backups_dst/$name"
+      if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+        mkdir -p "$backups_dst"
+        mv "$item" "$dest"
+      elif [[ -f "$item" && ! -L "$item" && -f "$dest" && ! -L "$dest" ]] && cmp -s "$item" "$dest"; then
+        rm -f "$item"
+      fi
+    done < <(find "$backups_src" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+  fi
+
+  local has_remaining=0
+  while IFS= read -r -d '' entry; do
+    has_remaining=1
+    break
+  done < <(find "$dir" -mindepth 1 ! -type d -print0 2>/dev/null)
+
+  if [[ $has_remaining -eq 1 ]]; then
+    backup_path "$dir"
+  else
+    rm -rf "$dir"
+  fi
+}
+
+karabiner_dir="$HOME/.config/karabiner"
+karabiner_prev_target=""
+if is_dot_symlink "$karabiner_dir" && [[ -d "$karabiner_dir" ]]; then
+  karabiner_prev_target="$(readlink "$karabiner_dir")"
 fi
-mkdir -p "$XDG_CONFIG_HOME/karabiner"
+
+prune_stale_dot_symlinks
+migrate_karabiner_dir "$karabiner_dir"
+backup_stow_conflicts
 
 # Stow configuration files into $HOME (never as root).
 STOW_BIN=""
@@ -840,6 +905,18 @@ if [[ -z "$STOW_BIN" ]]; then
 fi
 "$STOW_BIN" -d "$DOT_DIR" -t "$HOME" -R . < /dev/null
 
+# Restart Karabiner-Console-User-Server once when ~/.config/karabiner's symlink
+# changes so it begins watching karabiner.json at the new target.
+if [[ "$OS_NAME" == "Darwin" ]] && is_dot_symlink "$karabiner_dir" && [[ -d "$karabiner_dir" ]]; then
+  karabiner_new_target="$(readlink "$karabiner_dir")"
+  if [[ "$karabiner_new_target" != "$karabiner_prev_target" ]] && command -v launchctl >/dev/null 2>&1; then
+    karabiner_gui="gui/$(id -u)"
+    launchctl kickstart -k "$karabiner_gui/org.pqrs.service.agent.Karabiner-Console-User-Server-v3" >/dev/null 2>&1 \
+      || launchctl kickstart -k "$karabiner_gui/org.pqrs.service.agent.Karabiner-Console-User-Server" >/dev/null 2>&1 \
+      || true
+  fi
+fi
+
 # Install FiraCode Nerd Font idempotently (macOS GUI terminals).
 if [[ "$OS_NAME" == "Darwin" ]] && ! find "$HOME/Library/Fonts" -maxdepth 2 -iname '*FiraCode*' 2>/dev/null | grep . >/dev/null; then
   NERD_FONTS_REPO="${DOT_NERD_FONTS_REPO:-https://github.com/ryanoasis/nerd-fonts.git}"
@@ -865,7 +942,8 @@ else
   if [[ -e "$FZF_DIR" || -L "$FZF_DIR" ]]; then
     backup_path "$FZF_DIR"
   fi
-  GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$FZF_REPO" "$FZF_DIR" < /dev/null
+  GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$FZF_REPO" "$FZF_DIR" < /dev/null \
+    || echo "Warning: unable to clone fzf into $FZF_DIR; continuing." >&2
 fi
 if [[ -x "$FZF_DIR/install" ]]; then
   "$FZF_DIR/install" --xdg --no-bash --no-fish --key-bindings --completion --no-update-rc < /dev/null \
